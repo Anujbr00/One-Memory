@@ -113,7 +113,8 @@ fn closing_brace(s: &str) -> Option<usize> {
 /// Creates `dir` (and missing parents); `dir` itself is owner-only.
 /// Existing directories are left as they are.
 pub fn create_private_dir(dir: &Path) -> io::Result<()> {
-    if dir.is_dir() {
+    // An empty path is the current directory, as in `--config x.toml`.
+    if dir.as_os_str().is_empty() || dir.is_dir() {
         return Ok(());
     }
     if let Some(parent) = dir.parent() {

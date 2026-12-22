@@ -37,6 +37,8 @@ CREATE TABLE project_paths (
     project_id INTEGER NOT NULL REFERENCES projects (id) ON DELETE CASCADE
 ) STRICT;
 
+CREATE INDEX project_paths_by_project ON project_paths (project_id);
+
 CREATE TABLE sessions (
     id                 INTEGER PRIMARY KEY,
     tool               TEXT    NOT NULL,
@@ -118,6 +120,8 @@ CREATE TABLE notes (
     created_at INTEGER NOT NULL
 ) STRICT;
 
+CREATE INDEX notes_by_project ON notes (project_id, created_at);
+
 CREATE TABLE entities (
     id       INTEGER PRIMARY KEY,
     kind     TEXT NOT NULL CHECK (kind IN ('person', 'service', 'server', 'tool', 'other')),
@@ -131,6 +135,8 @@ CREATE TABLE entity_mentions (
     session_id INTEGER NOT NULL REFERENCES sessions (id) ON DELETE CASCADE,
     PRIMARY KEY (entity_id, session_id)
 ) STRICT, WITHOUT ROWID;
+
+CREATE INDEX entity_mentions_by_session ON entity_mentions (session_id);
 
 CREATE TABLE entity_relations (
     from_id    INTEGER NOT NULL REFERENCES entities (id) ON DELETE CASCADE,

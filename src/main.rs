@@ -16,7 +16,8 @@ use memoryd::registry::{self, Registry};
 #[derive(Parser)]
 #[command(name = "memoryd", version, about)]
 struct Cli {
-    /// Config file [default: ~/.config/memoryd/config.toml]
+    /// Config file; registry.toml is read from the same folder
+    /// [default: ~/.config/memoryd/config.toml]
     #[arg(long, global = true, env = "MEMORYD_CONFIG", value_name = "FILE")]
     config: Option<PathBuf>,
 

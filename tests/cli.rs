@@ -76,6 +76,21 @@ fn tools_lists_expanded_paths_and_user_changes() {
 }
 
 #[test]
+fn init_accepts_a_bare_config_file_name() {
+    let home = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_memoryd"))
+        .args(["init", "--config", "custom.toml"])
+        .env_clear()
+        .env("HOME", home.path())
+        .current_dir(home.path())
+        .output()
+        .unwrap();
+    stdout(&out);
+    assert!(home.path().join("custom.toml").exists());
+    assert!(home.path().join("registry.toml").exists());
+}
+
+#[test]
 fn errors_are_reported() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
