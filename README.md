@@ -69,8 +69,14 @@ sessions = ["~/.my-agent/logs/*.jsonl"]  # one match = one source unit
 | Kilo Code (legacy)   | VS Code `globalStorage/kilocode.kilo-code/tasks/`, `~/.kilocode/`   |
 | Command Code         | `~/.commandcode/projects/<project>/*.jsonl`                         |
 | FreeBuff / Codebuff  | `~/.config/manicode/projects/<project>/chats/*/chat-messages.json`  |
+| Gemini CLI           | `~/.gemini/tmp/<project>/chats/`, subagents one folder deeper       |
+| Google Antigravity   | `~/.gemini/antigravity*/brain/` and `conversations/*.db`            |
+| Hermes Agent         | `~/.hermes/state.db`, `~/.hermes/profiles/*/state.db`               |
+| Zed                  | `~/.local/share/zed/threads/threads.db`                             |
+| Zed (text threads)   | `~/.local/share/zed/conversations/*.zed.json`, older releases       |
 
-These come from each tool's documentation or source code, and environment
+These come from each tool's documentation or source code, except Antigravity,
+which publishes no schema and follows third-party readers. Environment
 overrides such as `CODEX_HOME` are honoured. FreeBuff and Codebuff share one
 folder and their chats can't be told apart.
 
@@ -120,7 +126,10 @@ python3 scripts/test_probe.py          # checks the probe leaks no names or text
 ```
 
 The probe prints only names on its own allowlist; anything else appears as a
-placeholder. `--legend probe-private.txt` shows you what the placeholders stand
-for. Don't share that file, and read `probe.txt` before you share it.
+placeholder. It opens only session files and their companions, and only reads
+them. `--legend probe-private.txt` shows you what the placeholders stand
+for. Don't share that file, and read `probe.txt` before you share it. It needs
+Python 3.11+; Zed's compressed threads also need Python 3.14+ or the `zstd`
+command.
 
 CI runs formatting, lints and tests on every push.

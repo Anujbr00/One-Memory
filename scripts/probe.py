@@ -5,8 +5,8 @@ A name from your machine is printed only if it is on an allowlist below: field
 names, a few enum values, built-in tool names, standard file names and known
 agent folders. Any other name shows as a placeholder such as <field3>, and keys
 that are data (MCP servers, file maps, ids) show as <key>. Message text, tool
-input and file contents are never printed, and only session files and their
-known companions are opened.
+input and file contents are never printed, only session files and their known
+companions are opened, and those are only read.
 
     python3 scripts/probe.py > probe.txt          # Python 3.11+, stdlib only
 
@@ -21,12 +21,15 @@ import glob
 import json
 import os
 import re
+import shutil
 import sqlite3
 import stat
+import subprocess
 import sys
 import time
 import tomllib
 import warnings
+from collections import Counter
 from pathlib import Path
 from urllib.parse import quote
 
@@ -48,11 +51,60 @@ DATA_CONTAINERS = words("""
     agentContext agentTemplates byModel changes customToolDefinitions
     dependencies env environment fileTokenScores fileTree files headers
     knowledgeFiles mcp mcpServers mcp_servers modelUsage permissions projects
-    responseHeaders shellConfigFiles toolDefinitions toolOutputs toolStats tools
-    trackedFileBackups userKnowledgeFiles variables
+    request_token_usage responseHeaders shellConfigFiles tool_results
+    toolDefinitions toolOutputs toolStats tools trackedFileBackups
+    userKnowledgeFiles variables
 """)
 
-FIELDS = DATA_CONTAINERS | words("""
+# Gemini CLI: packages/core/src/services/chatRecordingTypes.ts
+GEMINI_FIELDS = words("""
+    $patch $rewindTo $set allow_multiple cached case_sensitive
+    codeExecutionResult diffStat dir_path directories displayContent
+    exclude_pattern executableCode fileData fileDiff fileName fileUri
+    functionCall functionResponse include_pattern inlineData is_background
+    isSubagentProgress language lastUpdated memoryScratchpad mimeType newContent
+    orderIds originalContent parentCallId projectHash recentActivity removeIds
+    renderOutputAsMarkdown response resultDisplay sessionId startTime
+    subagentMetadata subject terminateReason thoughtSignature thoughts
+    toolSequence touchedPaths turnCount updates validationStatus workflowSummary
+""")
+
+# Google Antigravity transcripts, as third-party readers describe them.
+ANTIGRAVITY_FIELDS = words("""
+    AbsolutePath Arguments CommandLine Cwd DirectoryPath EndLine Instruction Path
+    Query SearchPath ServerName StartLine TargetFile ToolName Url
+    WaitMsBeforeAsync cache_read_tokens media step_index thinking toolAction
+    toolSummary tool_calls truncated_fields
+""")
+
+# Hermes: JSON stored in state.db columns.
+HERMES_FIELDS = words("""
+    chat_id chat_id_alt chat_name chat_topic chat_type function guild_id index
+    is_bot parent_chat_id platform profile response_item_id scope_id user_id
+    user_id_alt user_name
+""")
+
+# Zed: crates/agent/src, including its Rust enum variants.
+ZED_FIELDS = words("""
+    Agent Compaction Diagnostics Directory Fetch File GitDiff Image Mention
+    MergeConflict PastedImage ProviderNative RedactedThinking Resume Rule
+    Selection Skill Summary Symbol TerminalSelection Text Thinking Thread ToolUse
+    User abs_path allow_fs_write_all base_ref cd creases cumulative_token_usage
+    current_branch depth detailed_summary detailed_summary_state
+    display_description draft_prompt edits end_line entry_count git_state
+    head_sha include_errors include_warnings initial_project_snapshot is_error
+    is_hidden is_input_complete item_ix line_count line_range network_any_host
+    network_hosts new_text offset_in_item old_text outcomes parent_thread_id
+    profile_downgraded_for_restricted_workspace raw_input reasoning_details regex
+    remote_url sandbox_fallback sandbox_grants sandboxed_terminal_temp_dir
+    segments slash_command_output_sections start_line subagent_context
+    thinking_effort thinking_enabled thought_process_output_sections
+    thought_signature thread_only timeout_ms tool_use_id tool_use_limit_reached
+    tool_uses ui_scroll_position unsandboxed unsaved_buffer_paths uri
+    worktree_path worktree_snapshots write_paths zed
+""")
+
+FIELDS = DATA_CONTAINERS | GEMINI_FIELDS | ANTIGRAVITY_FIELDS | HERMES_FIELDS | ZED_FIELDS | words("""
     action active activeForm agent agentContext agentId agentName agentTemplates
     agentType agent_id agent_nickname agent_path agent_role ancestorRunIds answers
     approval_policy approvals_reviewer args arguments ask at attachments attempt
@@ -190,6 +242,13 @@ VALUES = words("""
     read_tool user_edited roo_edited cline_edited kilo_edited file_mentioned
     object array string number boolean null true false
     insert update delete add remove create rename move read write edit
+    gemini subagent validating scheduled executing awaiting_approval thought
+    passed ERROR TIMEOUT GOAL MAX_TURNS ABORTED ERROR_NO_COMPLETE_TASK_CALL
+    USER_INPUT PLANNER_RESPONSE GENERIC CHECKPOINT ERROR_MESSAGE SYSTEM_MESSAGE
+    EPHEMERAL_MESSAGE KNOWLEDGE_ARTIFACTS RUN_COMMAND CODE_ACTION VIEW_FILE
+    GREP_SEARCH LIST_DIRECTORY MCP_TOOL INVOKE_SUBAGENT USER_EXPLICIT MODEL
+    SYSTEM DONE RUNNING function reasoning.text reasoning.summary
+    reasoning.encrypted json Done Pending Canceled image_url
 """)
 
 TOOLS = words("""
@@ -217,16 +276,54 @@ TOOLS = words("""
     run_file_change_hooks run_terminal_command set_messages set_output
     spawn_agent_inline spawn_agents str_replace suggest_followups task_completed
     think_deeply update_subgoal write_file write_todos
+    activate_skill cli_help codebase_investigator complete_task enter_plan_mode
+    exit_plan_mode get_internal_docs google_web_search grep_search invoke_agent
+    read_many_files replace run_shell_command tracker_add_dependency
+    tracker_create_task tracker_get_task tracker_list_tasks tracker_update_task
+    tracker_visualize update_topic web_fetch
+    ask_permission ask_question browser_subagent call_mcp_tool command_status
+    define_subagent find_by_name invoke_subagent list_dir list_permissions
+    manage_task multi_replace_file_content read_browser_page read_url_content
+    replace_file_content run_command schedule search_web send_command_input
+    view_content_chunk view_file
+    annotate_preview browser_cdp browser_dialog browser_exec browser_vault
+    clarify close_terminal computer_use cronjob_manage delegate_task
+    execute_code image_generate kanban_attach kanban_attach_url
+    kanban_attachments kanban_block kanban_comment kanban_complete kanban_create
+    kanban_heartbeat kanban_link kanban_list kanban_request_changes
+    kanban_request_review kanban_show kanban_unblock manage_connections memory
+    process_manage session_search skill_manage skill_view skills_list terminal
+    text_to_speech todo_list vision_analyze web_extract
+    apply_code_action copy_path create_directory create_thread delete_path
+    diagnostics fetch find_path find_references get_code_actions
+    go_to_definition list_agents_and_models move_path rename_symbol
+    sandboxed_terminal
 """)
 
-# Tables whose rows are sampled for the shape of their JSON. Other tables show
-# only their columns and row count, so credential stores are never read.
-SESSION_TABLES = words("""
+# Tables whose rows are sampled for the shape of their JSON, per format. Other
+# tables show only their columns and row count, so credential stores are never
+# read.
+OPENCODE_TABLES = words("""
     event message part project session session_entry session_inbox session_input
     session_message session_part session_v2 todo
 """)
+SESSION_TABLES = {
+    "opencode-sqlite": OPENCODE_TABLES,
+    "kilo-sqlite": OPENCODE_TABLES,
+    "hermes-sqlite": words("sessions messages"),
+    "zed-sqlite": words("threads"),
+}
 
-TABLES = SESSION_TABLES | words("""
+TABLES = OPENCODE_TABLES | words("""
+    sessions messages threads
+    async_delegations compression_locks conversation_generations
+    gateway_heartbeats gateway_hygiene_state gateway_routing messages_fts
+    messages_fts_trigram resumable_subagents runtime_epoch schema_version
+    session_admissions session_model_usage session_turn_leases
+    sessions_change_journal state_meta system_prompts tool_attempts
+    worker_executions worker_receipts
+    battle_mode_infos conversation_summaries executor_metadata gen_metadata
+    parent_references steps trajectory_meta trajectory_metadata_blob
     __drizzle_migrations account account_state artifact automation blob blob_ref
     blob_ref_v2 blob_v2 codemode_repl_blob codemode_repl_blob_ref
     codemode_repl_session control_account credential data_migration env_secret
@@ -253,6 +350,40 @@ COLUMNS = FIELDS | words("""
     time_initialized time_suspended time_used time_viewed token_expiry tz vcs
     visibility visible_seq wake_on_restart when workspace_id worktree
     session_id updated_at
+    data_type folder_paths folder_paths_order
+    cascade_id conversation_id error_details has_subtrajectory idx
+    last_modified_time nesting_depth parent_conversation_id permissions
+    render_info size step_format step_payload step_type task_details
+    trajectory_id trajectory_type workspace_uris
+    _compressed_summary absorbed_message_uids acquired_at active actual_cost_usd
+    admission_id adoption_digest api_call_count api_content archived attempt_uid
+    auto_archived backend_id billing_base_url billing_mode billing_provider
+    cache_read_tokens cache_write_tokens call_uid chat_id chat_type
+    codex_message_items codex_reasoning_items compacted
+    compression_failure_cooldown_until compression_failure_error
+    compression_fallback_streak compression_ineffective_count
+    compression_overload_streak compression_recovery_deadline cost_source
+    cost_status created_source delegation_id delivered_at delivery_attempts
+    delivery_claim delivery_claimed_at delivery_state dispatched_at
+    display_identity display_kind display_metadata display_name display_order
+    effect_disposition end_reason ended_at entry_json estimated_cost_usd
+    event_json execution_id expiry_finalized failure_streak finish_reason
+    first_seen generation git_branch git_metadata_generation git_repo_root
+    handoff_error handoff_platform handoff_state hash hidden holder host
+    input_tokens instance_id intent last_activity_at last_activity_description
+    last_activity_provenance last_heartbeat last_read_at last_seen last_sequence
+    lineage_json message_count message_uid model_config observed origin_json
+    origin_session origin_session_id origin_ui_session_id output_tokens
+    owner_epoch owner_execution_id owner_pid owner_started_at parent_session_id
+    payload_digest payload_json pid pinned platform_message_id pricing_version
+    principal_id profile profile_name prompt_cache_clock reasoning
+    reasoning_content reasoning_details reasoning_tokens record_json request_id
+    request_row result_json rewind_count runtime_generation runtime_revision
+    session_key singleton source started_at stop_cause subagent_id system_prompt
+    system_prompt_hash target_session_id task task_json thread_id timestamp
+    title_source token_count tool_call_count tool_call_id tool_call_uid
+    tool_call_uids tool_calls tool_name tool_names transcript_mark
+    transcript_revision transport_profile user_id
 """)
 
 SQL_TYPES = words("""
@@ -274,7 +405,16 @@ FILES = words("""
     stats-cache.json statsig storage task_metadata.json tasks teams telemetry
     tmp todos tool-output trusted.json ui_messages.json usage-data version.json
     worktrees
+    .env GEMINI.md SOUL.md antigravity antigravity-cli antigravity-ide brain
+    config config.yaml conversation_summaries.db conversations copilot cron db
+    external_agents extensions google_accounts.json implicit installation_id
+    knowledge languages node oauth_creds.json presence profiles projects.json
+    state.db-shm state.db-wal state.json themes threads trustedFolders.json
+    a2a-oauth-tokens.json mcp-oauth-tokens.json
 """)
+
+# The only extensions printed when unnamed entries are counted by kind.
+SUFFIXES = words(".db .db-shm .db-wal .json .jsonl .log .md .pb .toml .txt .yaml .zst")
 
 # Agents, editors and other tools whose folder may be named.
 AGENT_FOLDERS = words("""
@@ -290,18 +430,30 @@ AGENT_FOLDERS = words("""
 """) | {"Code - OSS", "Code - Insiders"}
 
 # Companions of a session file that are worth describing, per adapter format.
+# "name" is beside the session file; "folder:name" is beside the nearest
+# enclosing folder called `folder`.
 SIDECARS = {
     "cline-task": ["ui_messages.json", "task_metadata.json"],
     "codebuff-chat": ["chat-meta.json", "run-state.json"],
+    "gemini-chat": ["chats:logs.json"],
+    "antigravity": [
+        "transcript_full.jsonl",
+        "brain:conversation_summaries.db",
+        "conversations:conversation_summaries.db",
+    ],
 }
 
 # A string in one of these fields is shown if it is in VALUES.
 DISCRIMINATORS = words("""
     type role subtype kind status stop_reason stopReason variant history_mode
     say ask finish level record_state record_source textType userType
-    entrypoint permissionMode
+    entrypoint permissionMode source terminateReason validationStatus
 """)
 TOOL_NAME_KEYS = words("tool toolName tool_name")
+# An object directly under one of these names a tool in its "name" field.
+TOOL_CALL_PARENTS = words(
+    "ToolUse function functionCall functionResponse toolCalls tool_calls tool_uses"
+)
 TOOL_CALL_TYPES = words(
     "tool tool_use server_tool_use function_call tool-call tool_call custom_tool_call"
 )
@@ -346,11 +498,14 @@ class Node:
         self.keys, self.items = {}, None
 
 
-def visit(node, value):
+def visit(node, value, parent=None):
+    """Adds value, found under the key `parent`, to the shape at node."""
     node.types.add(TYPE_NAMES.get(type(value), "other"))
     if isinstance(value, dict):
         kind = value.get("type")
-        calls_tool = isinstance(kind, str) and kind in TOOL_CALL_TYPES
+        calls_tool = parent in TOOL_CALL_PARENTS or (
+            isinstance(kind, str) and kind in TOOL_CALL_TYPES
+        )
         for key, child in value.items():
             sub = node.keys.setdefault(key, Node())
             if isinstance(child, str) and LABEL.fullmatch(child):
@@ -358,11 +513,11 @@ def visit(node, value):
                     sub.tools[child] = None
                 elif key in DISCRIMINATORS:
                     sub.values[child] = None
-            visit(sub, child)
+            visit(sub, child, key)
     elif isinstance(value, list):
         node.items = node.items or Node()
         for child in value:
-            visit(node.items, child)
+            visit(node.items, child, parent)
 
 
 def merge(nodes):
@@ -391,7 +546,9 @@ def labels(node, mask):
     shown += capped([mask.hide("value", v) for v in node.values if v not in VALUES])
     shown += sorted(t for t in node.tools if t in TOOLS)
     shown += capped(
-        ["mcp__<server>__<tool>" if t.startswith("mcp__") else mask.hide("tool", t)
+        ["mcp__<server>__<tool>" if t.startswith("mcp__")
+         else "mcp_<server>_<tool>" if t.startswith("mcp_")
+         else mask.hide("tool", t)
          for t in node.tools if t not in TOOLS]
     )
     return f"  {{{', '.join(shown)}}}" if shown else ""
@@ -460,51 +617,103 @@ def identifier(name):
     return '"' + name.replace('"', '""') + '"'
 
 
+def unzstd(data):
+    """Decompresses with whatever this machine has, or returns None."""
+    try:
+        from compression import zstd  # Python 3.14+
+    except ImportError:
+        tool = shutil.which("zstd")
+        if tool is None:
+            return None
+        return subprocess.run([tool, "-dcq"], input=data, capture_output=True,
+                              check=True, timeout=30).stdout
+    return zstd.decompress(data)
+
+
 def probe_column(db, table, column, shown, mask):
     """Shape of the JSON stored in one column, from its most recent rows."""
     query = f"SELECT {identifier(column)} FROM {identifier(table)}"
     try:
-        rows = db.execute(query + " ORDER BY rowid DESC LIMIT 200").fetchall()
+        rows = db.execute(query + " ORDER BY rowid DESC LIMIT 200")
     except sqlite3.OperationalError:  # WITHOUT ROWID
-        rows = db.execute(query + " LIMIT 200").fetchall()
-    values = []
+        rows = db.execute(query + " LIMIT 200")
+    values, size, packed = [], 0, 0
     for (cell,) in rows:
-        if isinstance(cell, str) and cell[:1] in "{[":
+        if isinstance(cell, bytes) and cell.startswith(b"\x28\xb5\x2f\xfd"):  # zstd
+            try:
+                cell = unzstd(cell)
+            except Exception:
+                cell = None
+            if cell is None:
+                packed += 1
+                continue
+        elif isinstance(cell, str):
+            cell = cell.removeprefix("\x00json:")  # how Hermes marks JSON content
+        if isinstance(cell, (str, bytes)) and cell[:1] in ("{", "[", b"{", b"["):
+            if values and size + len(cell) > MAX_BYTES:
+                break
+            size += len(cell)
             try:
                 values.append(json.loads(cell))
             except (ValueError, RecursionError):
                 pass
+    if packed:
+        print(f"    {shown}: {packed} zstd value(s) not read (needs Python 3.14+ or zstd)")
     if values:
         print(f"    JSON in {shown}:")
         print_shape(values, mask, "      ")
 
 
-def probe_table(db, table, mask):
+def probe_table(db, table, sampled, mask):
     name = mask.show("table", table, TABLES)
     columns = db.execute(f"PRAGMA table_info({identifier(table)})").fetchall()
     count = db.execute(f"SELECT count(*) FROM {identifier(table)}").fetchone()[0]
     described = []
     for column in columns:
         kind = column[2].split("(")[0].strip().lower()
-        described.append(f"{mask.show('column', column[1], COLUMNS)} {kind if kind in SQL_TYPES else '?'}")
+        name_and_type = f"{mask.show('column', column[1], COLUMNS)} {kind if kind in SQL_TYPES else '?'}"
+        described.append(name_and_type.rstrip())  # full-text columns have no type
     print(f"  table {name} ({count} rows): {', '.join(described)}")
-    if table in SESSION_TABLES:
+    if table in sampled:
         for column in columns:
             shown = f"{name}.{mask.show('column', column[1], COLUMNS)}"
             safely(probe_column, db, table, column[1], shown, mask)
 
 
-def probe_sqlite(path, mask):
-    db = sqlite3.connect(f"file:{quote(path)}?mode=ro", uri=True, timeout=5)
-    query = "SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name"
-    for (table,) in db.execute(query).fetchall():
-        if not table.startswith("sqlite_"):
-            safely(probe_table, db, table, mask)
+def open_read_only(path):
+    """mode=ro alone creates -wal and -shm files beside an idle WAL database.
+
+    SQLite may still update its -shm scratch index beside a database that is in
+    use or was not closed cleanly.
+    """
+    with open(path, "rb") as f:
+        wal_mode = f.read(20)[18:] == b"\x02\x02"
+    wal = path + "-wal"
+    idle = wal_mode and (not os.path.exists(wal) or os.path.getsize(wal) == 0)
+    options = "mode=ro&immutable=1" if idle else "mode=ro"
+    return sqlite3.connect(f"file:{quote(path)}?{options}", uri=True, timeout=5)
 
 
-def probe_file(path, database, mask):
+def probe_sqlite(path, sampled, mask):
+    db = open_read_only(path)
+    query = "SELECT name, sql FROM sqlite_master WHERE type = 'table' ORDER BY name"
+    tables = db.execute(query).fetchall()
+    # A full-text index keeps its data in more tables named after it; skip those.
+    internal = {
+        f"{name}_{part}"
+        for name, sql in tables
+        if (sql or "").upper().startswith("CREATE VIRTUAL")
+        for part in ("config", "content", "data", "docsize", "idx")
+    }
+    for table, _ in tables:
+        if not table.startswith("sqlite_") and table not in internal:
+            safely(probe_table, db, table, sampled, mask)
+    db.close()
+
+
+def probe_file(path, database, sampled, mask):
     if database:
-        probe_sqlite(path, mask)
+        probe_sqlite(path, sampled, mask)
     elif path.endswith(".zst"):
         print("    (zstd-compressed; not read)")
     else:
@@ -535,6 +744,20 @@ def expand(pattern):
     return None if missing or not pattern.startswith("/") else pattern
 
 
+def kinds(folder, names):
+    """What unnamed entries are, such as "2 folders, 10 .db", without names."""
+    count = Counter(
+        "folder" if os.path.isdir(os.path.join(folder, name))
+        else suffix if (suffix := Path(name).suffix) in SUFFIXES
+        else "other"
+        for name in names
+    )
+    return ", ".join(
+        f"{n} {kind}{'s' if kind == 'folder' and n > 1 else ''}"
+        for kind, n in sorted(count.items())
+    )
+
+
 def list_folder(raw, mask):
     for folder in glob.glob(expand(raw) or "", include_hidden=True):
         if not os.path.isdir(folder):
@@ -545,7 +768,7 @@ def list_folder(raw, mask):
         for entry in [e for e in others if not ID_LIKE.fullmatch(e)][:30]:
             mask.hide("file", entry)
         if others:
-            named.append(f"+{len(others)} not named")
+            named.append(f"+{len(others)} not named: {kinds(folder, others)}")
         print(f"  folder {raw}: {len(entries)} entries ({', '.join(named)})")
 
 
@@ -582,22 +805,42 @@ def probe_tool(tool, mask):
         print("  no session files found")
         return
     database = tool["format"].endswith("-sqlite")
-    samples = sorted(files, key=lambda p: files[p].st_mtime, reverse=True)[:2]
+    sampled = SESSION_TABLES.get(tool["format"], frozenset())
+    # The two newest of each file type, so a tool with transcripts and
+    # databases shows both.
+    samples, taken = [], Counter()
+    for path in sorted(files, key=lambda p: files[p].st_mtime, reverse=True):
+        suffix = Path(path).suffix
+        if taken[suffix] < 2:
+            taken[suffix] += 1
+            samples.append(path)
     for i, path in enumerate(samples, 1):
         suffix = Path(path).suffix
         suffix = suffix if suffix in {".json", ".jsonl", ".db", ".zst"} else "other type"
         print(f"  sample {i} ({files[path].st_size / 1e6:.2f} MB, {suffix})")
-        safely(probe_file, path, database, mask)
+        safely(probe_file, path, database or suffix == ".db", sampled, mask)
     if not database:
-        folder, name = os.path.split(samples[0])
-        sidecars = [(n, n) for n in SIDECARS.get(tool["format"], [])]
-        if name.endswith(".jsonl"):
-            sidecars.append((name.removesuffix(".jsonl") + ".meta.json", "<session>.meta.json"))
-        for filename, shown in sidecars:
-            path = os.path.join(folder, filename)
-            if os.path.isfile(path):
-                print(f"  sidecar {shown}")
-                safely(probe_file, path, False, mask)
+        described = set()
+        for path in samples:
+            for shown, companion in companions(tool["format"], path):
+                if shown not in described and os.path.isfile(companion):
+                    described.add(shown)
+                    print(f"  sidecar {shown}")
+                    safely(probe_file, companion, companion.endswith(".db"), sampled, mask)
+
+
+def companions(kind, session):
+    """(label, path) of the files that may go with a session file."""
+    folder, name = os.path.split(session)
+    for spec in SIDECARS.get(kind, []):
+        anchor, _, filename = spec.rpartition(":")
+        base = Path(folder)
+        if anchor:
+            base = next((p.parent for p in (base, *base.parents) if p.name == anchor), None)
+        if base is not None:
+            yield filename, str(base / filename)
+    if name.endswith(".jsonl"):
+        yield "<session>.meta.json", os.path.join(folder, name.removesuffix(".jsonl") + ".meta.json")
 
 
 def other_agents(known, mask):
