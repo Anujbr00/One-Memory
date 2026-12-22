@@ -168,7 +168,10 @@ impl Tool {
             glob::Pattern::new(&pattern).with_context(|| format!("bad glob {raw:?}"))?;
         }
         for raw in &self.exclude {
-            ensure!(!raw.contains('/'), "exclude matches file names only: {raw:?}");
+            ensure!(
+                !raw.contains('/'),
+                "exclude matches file names only: {raw:?}"
+            );
             glob::Pattern::new(raw).with_context(|| format!("bad glob {raw:?}"))?;
         }
         Ok(())
@@ -217,11 +220,7 @@ mod tests {
                 .unwrap()
                 .into_iter()
                 .filter_map(|(_, p)| p)
-                .any(|p| {
-                    glob::Pattern::new(&p)
-                        .unwrap()
-                        .matches_with(path, options)
-                })
+                .any(|p| glob::Pattern::new(&p).unwrap().matches_with(path, options))
     }
 
     #[test]
@@ -246,18 +245,36 @@ mod tests {
     fn builtin_patterns_match_documented_layouts() {
         let r = Registry::builtin().unwrap();
         let yes = [
-            ("claude-code", "/home/u/.claude/projects/-home-u-app/0b6c.jsonl"),
-            ("claude-code", "/home/u/.claude/projects/-home-u-app/0b6c/subagents/agent-1.jsonl"),
-            ("codex", "/home/u/.codex/sessions/2026/12/22/rollout-2026-12-22T10-00-00-0199.jsonl"),
-            ("codex", "/home/u/.codex/sessions/2026/12/01/rollout-2026-12-01T10-00-00-0199.jsonl.zst"),
-            ("codex", "/home/u/.codex/archived_sessions/rollout-2026-12-01T10-00-00-0199.jsonl"),
+            (
+                "claude-code",
+                "/home/u/.claude/projects/-home-u-app/0b6c.jsonl",
+            ),
+            (
+                "claude-code",
+                "/home/u/.claude/projects/-home-u-app/0b6c/subagents/agent-1.jsonl",
+            ),
+            (
+                "codex",
+                "/home/u/.codex/sessions/2026/12/22/rollout-2026-12-22T10-00-00-0199.jsonl",
+            ),
+            (
+                "codex",
+                "/home/u/.codex/sessions/2026/12/01/rollout-2026-12-01T10-00-00-0199.jsonl.zst",
+            ),
+            (
+                "codex",
+                "/home/u/.codex/archived_sessions/rollout-2026-12-01T10-00-00-0199.jsonl",
+            ),
             ("opencode", "/home/u/.local/share/opencode/opencode.db"),
             ("kilo", "/home/u/.local/share/kilo/kilo.db"),
             (
                 "kilo-legacy",
                 "/home/u/.config/Code - OSS/User/globalStorage/kilocode.kilo-code/tasks/1/api_conversation_history.json",
             ),
-            ("command-code", "/home/u/.commandcode/projects/home-u-app/9f2.jsonl"),
+            (
+                "command-code",
+                "/home/u/.commandcode/projects/home-u-app/9f2.jsonl",
+            ),
             (
                 "freebuff",
                 "/home/u/.config/manicode/projects/app/chats/2026-12-22T10-00-00.000Z/chat-messages.json",
@@ -267,15 +284,30 @@ mod tests {
             assert!(matches(&r, id, &home, path), "{id} should match {path}");
         }
         let no = [
-            ("claude-code", "/home/u/.claude/projects/p/0b6c.orphaned-20261201-x.jsonl"),
+            (
+                "claude-code",
+                "/home/u/.claude/projects/p/0b6c.orphaned-20261201-x.jsonl",
+            ),
             ("claude-code", "/home/u/.claude/history.jsonl"),
             ("opencode", "/home/u/.local/share/opencode/opencode.db-wal"),
-            ("command-code", "/home/u/.commandcode/projects/p/9f2.checkpoints.jsonl"),
-            ("command-code", "/home/u/.commandcode/projects/p/9f2.prompts.jsonl"),
-            ("command-code", "/home/u/.commandcode/projects/p/9f2.meta.json"),
+            (
+                "command-code",
+                "/home/u/.commandcode/projects/p/9f2.checkpoints.jsonl",
+            ),
+            (
+                "command-code",
+                "/home/u/.commandcode/projects/p/9f2.prompts.jsonl",
+            ),
+            (
+                "command-code",
+                "/home/u/.commandcode/projects/p/9f2.meta.json",
+            ),
         ];
         for (id, path) in no {
-            assert!(!matches(&r, id, &home, path), "{id} should not match {path}");
+            assert!(
+                !matches(&r, id, &home, path),
+                "{id} should not match {path}"
+            );
         }
     }
 
@@ -333,7 +365,10 @@ mod tests {
         assert!(new("sessions = [\"relative/*.jsonl\"]").is_err());
         assert!(new("sessions = [\"/a/[\"]").is_err());
         assert!(new("sessions = [\"/a\"]\nexclude = [\"b/c\"]").is_err());
-        assert!(new("sessions = [\"/a\"]\npath = \"/b\"").is_err(), "unknown key");
+        assert!(
+            new("sessions = [\"/a\"]\npath = \"/b\"").is_err(),
+            "unknown key"
+        );
         let twice = "[[tool]]\nid = \"codex\"\n[[tool]]\nid = \"codex\"\n";
         assert!(Registry::builtin().unwrap().apply(twice).is_err());
     }

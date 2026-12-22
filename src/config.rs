@@ -74,7 +74,10 @@ impl Config {
                 let dir = paths::expand(raw, env, false)?
                     .with_context(|| format!("storage.data_dir {raw:?} uses an unset variable"))?;
                 let dir = PathBuf::from(dir);
-                ensure!(dir.is_absolute(), "storage.data_dir must be an absolute path");
+                ensure!(
+                    dir.is_absolute(),
+                    "storage.data_dir must be an absolute path"
+                );
                 dir
             }
             None => paths::data_dir(env)?,
@@ -120,7 +123,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(config.backup.schedule, Schedule::Daily);
-        assert_eq!(config.database_path(&env).unwrap(), Path::new("/h/mem/memory.db"));
+        assert_eq!(
+            config.database_path(&env).unwrap(),
+            Path::new("/h/mem/memory.db")
+        );
     }
 
     #[test]

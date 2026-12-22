@@ -139,7 +139,10 @@ fn status(out: &mut impl Write, config_file: &Path, registry_file: &Path) -> Res
         " (not created; run `memoryd init`)"
     };
     writeln!(out, "config    {}{missing}", config_file.display())?;
-    writeln!(out, "tools     {enabled} enabled (detection arrives in stage 2)")?;
+    writeln!(
+        out,
+        "tools     {enabled} enabled (detection arrives in stage 2)"
+    )?;
     if !database.exists() {
         writeln!(
             out,

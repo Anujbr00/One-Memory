@@ -11,14 +11,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: Swatinem/rust-cache@v2
-      - name: Format
-        run: cargo fmt --check
-      - name: Lint
-        run: cargo clippy --all-targets -- -D warnings
-      - name: Test
-        run: cargo test
-      - name: Release build and footprint
-        run: |
-          cargo build --release
-          ls -l target/release/memoryd
-          HOME="$(mktemp -d)" /usr/bin/time -f 'init: peak %M KB, %es' target/release/memoryd init
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release

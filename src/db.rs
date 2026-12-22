@@ -90,7 +90,9 @@ impl Store {
     pub fn state(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .conn
-            .query_row("SELECT value FROM state WHERE key = ?1", [key], |row| row.get(0))
+            .query_row("SELECT value FROM state WHERE key = ?1", [key], |row| {
+                row.get(0)
+            })
             .optional()?)
     }
 }

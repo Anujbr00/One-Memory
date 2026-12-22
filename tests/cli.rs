@@ -31,7 +31,10 @@ fn init_creates_private_files_and_is_repeatable() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
     assert!(stdout(&memoryd(h, &["status"])).contains("not created"));
-    assert!(!h.join(".local").exists(), "status must not create anything");
+    assert!(
+        !h.join(".local").exists(),
+        "status must not create anything"
+    );
 
     let first = stdout(&memoryd(h, &["init"]));
     assert!(first.contains("created"), "{first}");

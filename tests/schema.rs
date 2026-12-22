@@ -70,16 +70,24 @@ fn enum_strings_satisfy_the_check_constraints() {
 fn message_search_follows_inserts_updates_and_deletes() {
     let (_dir, store) = store();
     let conn = store.connection();
-    add_message(conn, 0, "user", "text", "Two decisions about get_project_context");
+    add_message(
+        conn,
+        0,
+        "user",
+        "text",
+        "Two decisions about get_project_context",
+    );
     assert_eq!(hits(conn, "messages_fts", "decision"), 1, "stemmed");
     assert_eq!(hits(conn, "messages_fts", "\"get_project_context\""), 1);
 
-    conn.execute("UPDATE messages SET content = 'redacted'", []).unwrap();
+    conn.execute("UPDATE messages SET content = 'redacted'", [])
+        .unwrap();
     assert_eq!(hits(conn, "messages_fts", "decision"), 0);
     assert_eq!(hits(conn, "messages_fts", "redacted"), 1);
 
     // Deleting the session cascades to messages, which updates the index.
-    conn.execute("DELETE FROM sessions WHERE id = 1", []).unwrap();
+    conn.execute("DELETE FROM sessions WHERE id = 1", [])
+        .unwrap();
     assert_eq!(hits(conn, "messages_fts", "redacted"), 0);
     conn.execute(
         "INSERT INTO messages_fts (messages_fts, rank) VALUES ('integrity-check', 1)",
@@ -119,8 +127,10 @@ fn memory_search_covers_summaries_and_notes() {
     assert_eq!(hits(conn, "memory_fts", "sqlite OR fts5"), 0);
     assert_eq!(hits(conn, "memory_fts", "postgres"), 1);
 
-    conn.execute("DELETE FROM projects WHERE id = 1", []).unwrap();
-    conn.execute("DELETE FROM sessions WHERE id = 1", []).unwrap();
+    conn.execute("DELETE FROM projects WHERE id = 1", [])
+        .unwrap();
+    conn.execute("DELETE FROM sessions WHERE id = 1", [])
+        .unwrap();
     let left: i64 = conn
         .query_row("SELECT count(*) FROM memory_fts", [], |row| row.get(0))
         .unwrap();
