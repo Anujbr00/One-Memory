@@ -1,0 +1,70 @@
+name: debug-report
+
+# Temporary: makes build output readable through the GitHub API while the agent
+# brings up stage 2A. Removed before the work is reported.
+
+on: [push]
+
+permissions:
+  contents: read
+  checks: write
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v7
+      - uses: Swatinem/rust-cache@v2
+      - name: Build, test, measure
+        run: |
+          set +e
+          mkdir -p /tmp/r
+          cargo fmt; git diff -- '*.rs' > /tmp/r/fmt.diff
+          cargo clippy --all-targets -- -D warnings > /tmp/r/clippy.txt 2>&1; echo "clippy exit $?" >> /tmp/r/clippy.txt
+          cargo test --no-fail-fast > /tmp/r/test.txt 2>&1; echo "test exit $?" >> /tmp/r/test.txt
+          cargo build --release > /tmp/r/release.txt 2>&1; echo "build exit $?" >> /tmp/r/release.txt
+          sudo apt-get install -y -qq time > /dev/null 2>&1
+          (
+            stat -c 'binary %s bytes' target/release/memoryd
+            bin="$PWD/target/release/memoryd"
+            export HOME="$(mktemp -d)"
+            python3 - <<'PY'
+          import json, os, pathlib
+          home = pathlib.Path(os.environ["HOME"])
+          folder = home / ".claude/projects/-tmp-big"
+          folder.mkdir(parents=True)
+          output = "compiling module: ok\n" * 50000
+          with open(folder / "b16b0001.jsonl", "w") as f:
+              def line(kind, uuid, parent, content):
+                  f.write(json.dumps({"type": kind, "uuid": uuid, "parentUuid": parent,
+                                      "cwd": "/tmp/big", "message": {"content": content}}) + "\n")
+              line("user", "u0", None, "run the build")
+              parent = "u0"
+              for i in range(200):
+                  line("assistant", f"c{i}", parent,
+                       [{"type": "tool_use", "id": f"t{i}", "name": "Bash", "input": {"command": "make"}}])
+                  line("user", f"r{i}", f"c{i}",
+                       [{"type": "tool_result", "tool_use_id": f"t{i}", "content": output}])
+                  parent = f"r{i}"
+          PY
+            du -b "$HOME/.claude/projects/-tmp-big/b16b0001.jsonl"
+            for cmd in init sync sync status; do
+              /usr/bin/time -f "$cmd: peak %M KB, %es" "$bin" $cmd
+            done
+            du -b "$HOME/.local/share/memoryd/"*
+          ) > /tmp/r/run.txt 2>&1
+          cp Cargo.lock /tmp/r/Cargo.lock
+      - name: Publish as check runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for f in /tmp/r/*; do
+            tail -c 60000 "$f" > /tmp/part
+            gh api "repos/$GITHUB_REPOSITORY/check-runs" --silent \
+              -f name="report-$(basename "$f")" -f head_sha="$GITHUB_SHA" \
+              -f status=completed -f conclusion=neutral \
+              -f "output[title]=$(basename "$f")" -f "output[summary]=report" \
+              -F "output[text]=@/tmp/part"
+          done
