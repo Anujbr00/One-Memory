@@ -1,0 +1,6 @@
+/target
+__pycache__/
+# memoryd data never belongs in the code repository.
+*.db
+*.db-wal
+*.db-shm

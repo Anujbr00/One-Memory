@@ -1,0 +1,111 @@
+# memoryd's built-in tool registry, compiled into the binary.
+#
+# Don't edit this to change your setup: put the same keys in
+# ~/.config/memoryd/registry.toml (`memoryd init` creates it).
+#
+#   id        stable key stored with every session
+#   name      shown in listings
+#   format    which adapter in src/adapters/ parses the matches
+#   sessions  globs; each match is one source unit (a transcript, a task's main
+#             file, or a database). `~` and `${VAR:-default}` are expanded; a
+#             pattern whose variable is unset (with no default) is skipped
+#   exclude   file-name globs to ignore among the matches
+#   detect    globs whose existence means the tool is installed
+#   enabled   false turns a tool off
+#
+# Paths come from each tool's docs or source code (checked December 2026).
+# Discovery only ever reads what actually exists on this machine.
+
+version = 1
+
+# https://code.claude.com/docs/en/sessions
+# Claude Code deletes transcripts after 30 days unless cleanupPeriodDays is set.
+[[tool]]
+id = "claude-code"
+name = "Claude Code"
+format = "claude-jsonl"
+sessions = [
+    "${CLAUDE_CONFIG_DIR:-~/.claude}/projects/*/*.jsonl",
+    "${CLAUDE_CONFIG_DIR:-~/.claude}/projects/*/*/subagents/*.jsonl",
+    # Some older installs.
+    "~/.config/claude/projects/*/*.jsonl",
+    "~/.config/claude/projects/*/*/subagents/*.jsonl",
+]
+exclude = ["*.orphaned-*.jsonl"]
+detect = ["${CLAUDE_CONFIG_DIR:-~/.claude}"]
+
+# github.com/openai/codex, codex-rs/rollout
+# Codex can zstd-compress sessions older than a week (off by default today).
+[[tool]]
+id = "codex"
+name = "Codex CLI"
+format = "codex-rollout"
+sessions = [
+    "${CODEX_HOME:-~/.codex}/sessions/*/*/*/rollout-*.jsonl",
+    "${CODEX_HOME:-~/.codex}/sessions/*/*/*/rollout-*.jsonl.zst",
+    "${CODEX_HOME:-~/.codex}/archived_sessions/rollout-*.jsonl",
+    "${CODEX_HOME:-~/.codex}/archived_sessions/rollout-*.jsonl.zst",
+]
+detect = ["${CODEX_HOME:-~/.codex}"]
+
+# github.com/anomalyco/opencode, packages/cli/src/database-path.ts
+# Every session lives in one SQLite database.
+[[tool]]
+id = "opencode"
+name = "OpenCode"
+format = "opencode-sqlite"
+sessions = [
+    "${XDG_DATA_HOME:-~/.local/share}/opencode/opencode*.db",
+    "${OPENCODE_DB}",
+]
+detect = ["${XDG_DATA_HOME:-~/.local/share}/opencode"]
+
+# github.com/Kilo-Org/kilocode, packages/opencode/src/storage/db.ts
+# The current Kilo Code (CLI and extension) is built on OpenCode.
+[[tool]]
+id = "kilo"
+name = "Kilo Code"
+format = "kilo-sqlite"
+sessions = [
+    "${XDG_DATA_HOME:-~/.local/share}/kilo/kilo*.db",
+    "${XDG_DATA_HOME:-~/.local/share}/kilo/opencode*.db",
+    "${KILO_DB}",
+]
+detect = ["${XDG_DATA_HOME:-~/.local/share}/kilo"]
+
+# The older Cline-based Kilo Code: one directory per task. The `*` covers
+# VS Code, Code - OSS, VSCodium, Cursor and other forks.
+[[tool]]
+id = "kilo-legacy"
+name = "Kilo Code (legacy)"
+format = "cline-task"
+sessions = [
+    "${XDG_CONFIG_HOME:-~/.config}/*/User/globalStorage/kilocode.kilo-code/tasks/*/api_conversation_history.json",
+    "~/.vscode-server/data/User/globalStorage/kilocode.kilo-code/tasks/*/api_conversation_history.json",
+    "~/.kilocode/cli/global/tasks/*/api_conversation_history.json",
+]
+detect = [
+    "${XDG_CONFIG_HOME:-~/.config}/*/User/globalStorage/kilocode.kilo-code/tasks",
+    "~/.vscode-server/data/User/globalStorage/kilocode.kilo-code/tasks",
+    "~/.kilocode/cli/global/tasks",
+]
+
+# https://commandcode.ai/docs/sessions
+[[tool]]
+id = "command-code"
+name = "Command Code"
+format = "commandcode-jsonl"
+sessions = ["~/.commandcode/projects/*/*.jsonl"]
+exclude = ["*.checkpoints.jsonl", "*.prompts.jsonl"]
+detect = ["~/.commandcode"]
+
+# github.com/CodebuffAI/freebuff, cli/src/utils/config-dir.ts
+# FreeBuff and Codebuff write to the same folder and cannot be told apart.
+[[tool]]
+id = "freebuff"
+name = "FreeBuff / Codebuff"
+format = "codebuff-chat"
+sessions = [
+    "${FREEBUFF_CONFIG_DIR:-~/.config/manicode}/projects/*/chats/*/chat-messages.json",
+]
+detect = ["${FREEBUFF_CONFIG_DIR:-~/.config/manicode}"]

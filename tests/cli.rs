@@ -1,0 +1,88 @@
+//! Runs the built binary against a throwaway HOME.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::{Command, Output};
+
+fn memoryd(home: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_memoryd"))
+        .args(args)
+        .env_clear()
+        .env("HOME", home)
+        .output()
+        .unwrap()
+}
+
+fn stdout(output: &Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout.clone()).unwrap()
+}
+
+fn mode(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn init_creates_private_files_and_is_repeatable() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    assert!(stdout(&memoryd(h, &["status"])).contains("not created"));
+    assert!(!h.join(".local").exists(), "status must not create anything");
+
+    let first = stdout(&memoryd(h, &["init"]));
+    assert!(first.contains("created"), "{first}");
+    let config = h.join(".config/memoryd");
+    let data = h.join(".local/share/memoryd");
+    assert_eq!(mode(&config), 0o700);
+    assert_eq!(mode(&data), 0o700);
+    assert_eq!(mode(&config.join("config.toml")), 0o600);
+    assert_eq!(mode(&config.join("registry.toml")), 0o600);
+    assert_eq!(mode(&data.join("memory.db")), 0o600);
+
+    let second = stdout(&memoryd(h, &["init"]));
+    assert!(second.contains("kept"), "{second}");
+    let status = stdout(&memoryd(h, &["status"]));
+    assert!(status.contains("schema v1"), "{status}");
+    assert!(status.contains("sessions  0"), "{status}");
+    assert!(status.contains("backup    never"), "{status}");
+}
+
+#[test]
+fn tools_lists_expanded_paths_and_user_changes() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    stdout(&memoryd(h, &["init"]));
+    std::fs::write(
+        h.join(".config/memoryd/registry.toml"),
+        "[[tool]]\nid = \"codex\"\nenabled = false\n",
+    )
+    .unwrap();
+    let out = stdout(&memoryd(h, &["tools"]));
+    let claude = format!("{}/.claude/projects/*/*.jsonl", h.display());
+    assert!(out.contains(&claude), "{out}");
+    assert!(out.contains("${OPENCODE_DB}  (skipped"), "{out}");
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("codex") && l.ends_with("(disabled)")),
+        "{out}"
+    );
+}
+
+#[test]
+fn errors_are_reported() {
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    let scan = memoryd(h, &["scan"]);
+    assert!(!scan.status.success());
+    assert!(String::from_utf8_lossy(&scan.stderr).contains("stage 2"));
+
+    let bad = h.join("bad.toml");
+    std::fs::write(&bad, "[storag]\n").unwrap();
+    let status = memoryd(h, &["status", "--config", bad.to_str().unwrap()]);
+    assert!(!status.status.success());
+    assert!(String::from_utf8_lossy(&status.stderr).contains("bad.toml"));
+}
