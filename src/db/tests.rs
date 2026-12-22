@@ -1,16 +1,16 @@
-//! Behaviour the schema itself guarantees: full-text indexes stay in step,
-//! and sessions outlive the files they came from.
+//! Behaviour the schema guarantees: full-text indexes stay in step, sessions
+//! outlive the files they came from, and older databases migrate.
 
-use memoryd::adapters::{Action, Kind, Role};
-use memoryd::db::{Counts, Store};
-use rusqlite::{Connection, params};
+use rusqlite::params;
+
+use super::*;
 
 /// A store with one project, one source and one session.
 fn store() -> (tempfile::TempDir, Store) {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(&dir.path().join("memory.db")).unwrap();
     store
-        .connection()
+        .conn
         .execute_batch(
             "INSERT INTO projects (id, identity_key, name, created_at, updated_at)
                  VALUES (1, 'path:/p', 'p', 0, 0);
@@ -44,7 +44,7 @@ fn add_message(conn: &Connection, seq: i64, role: &str, kind: &str, text: &str) 
 #[test]
 fn enum_strings_satisfy_the_check_constraints() {
     let (_dir, store) = store();
-    let conn = store.connection();
+    let conn = &store.conn;
     let mut seq = 0;
     for role in Role::ALL {
         for kind in Kind::ALL {
@@ -69,7 +69,7 @@ fn enum_strings_satisfy_the_check_constraints() {
 #[test]
 fn message_search_follows_inserts_updates_and_deletes() {
     let (_dir, store) = store();
-    let conn = store.connection();
+    let conn = &store.conn;
     add_message(
         conn,
         0,
@@ -99,7 +99,7 @@ fn message_search_follows_inserts_updates_and_deletes() {
 #[test]
 fn memory_search_covers_summaries_and_notes() {
     let (_dir, store) = store();
-    let conn = store.connection();
+    let conn = &store.conn;
     conn.execute_batch(
         "INSERT INTO session_summaries
              (session_id, input_hash, model, prompt_version, summary, decisions, created_at)
@@ -140,11 +140,8 @@ fn memory_search_covers_summaries_and_notes() {
 #[test]
 fn sessions_outlive_their_source_files() {
     let (_dir, store) = store();
-    add_message(store.connection(), 0, "user", "text", "kept");
-    store
-        .connection()
-        .execute("DELETE FROM sources", [])
-        .unwrap();
+    add_message(&store.conn, 0, "user", "text", "kept");
+    store.conn.execute("DELETE FROM sources", []).unwrap();
     assert_eq!(
         store.counts().unwrap(),
         Counts {
@@ -162,12 +159,34 @@ fn reopening_is_a_no_op_and_newer_schemas_are_refused() {
     let path = dir.path().join("memory.db");
     Store::open(&path).unwrap();
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 1);
+    assert_eq!(store.schema_version().unwrap(), 2);
     store
-        .connection()
+        .conn
         .execute_batch("PRAGMA user_version = 99")
         .unwrap();
     drop(store);
     let error = Store::open(&path).err().unwrap().to_string();
     assert!(error.contains("newer"), "{error}");
+}
+
+#[test]
+fn a_stage_1_database_migrates() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory.db");
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(MIGRATIONS[0]).unwrap();
+    conn.pragma_update(None, "user_version", 1).unwrap();
+    conn.execute_batch(
+        "INSERT INTO sessions (id, tool, external_id, content_hash, ingested_at)
+             VALUES (1, 'claude-code', 'x', 'h', 0);
+         INSERT INTO messages (session_id, seq, role, kind, content)
+             VALUES (1, 0, 'user', 'text', 'older words');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(hits(&store.conn, "messages_fts", "older"), 1);
+    assert_eq!(store.counts().unwrap().messages, 1);
 }

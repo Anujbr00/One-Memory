@@ -1,7 +1,7 @@
 //! The tool registry: which agents exist, where their sessions live and which
 //! adapter reads them. Built-in entries, with the user's registry.toml on top.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -76,6 +76,21 @@ impl Registry {
 
     pub fn get(&self, id: &str) -> Option<&Tool> {
         self.tools.iter().find(|tool| tool.id == id)
+    }
+
+    /// The environment variables that session paths depend on, `HOME` included.
+    pub fn variables(&self) -> BTreeSet<String> {
+        let mut names = BTreeSet::from(["HOME".to_string()]);
+        for raw in self.tools.iter().flat_map(|tool| &tool.sessions) {
+            for rest in raw.split("${").skip(1) {
+                let name = rest
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                names.insert(name);
+            }
+        }
+        names
     }
 
     /// Merges one registry file: known ids are changed key by key, new ids are
@@ -259,6 +274,10 @@ mod tests {
                 "/home/u/.claude/projects/-home-u-app/0b6c/subagents/agent-1.jsonl",
             ),
             (
+                "claude-code",
+                "/home/u/.claude/projects/p/0b6c/subagents/workflows/wf_1/agent-2.jsonl",
+            ),
+            (
                 "codex",
                 "/home/u/.codex/sessions/2026/12/22/rollout-2026-12-22T10-00-00-0199.jsonl",
             ),
@@ -321,6 +340,10 @@ mod tests {
                 "/home/u/.claude/projects/p/0b6c.orphaned-20261201-x.jsonl",
             ),
             ("claude-code", "/home/u/.claude/history.jsonl"),
+            (
+                "claude-code",
+                "/home/u/.claude/projects/p/0b6c/subagents/workflows/wf_1/journal.jsonl",
+            ),
             ("opencode", "/home/u/.local/share/opencode/opencode.db-wal"),
             (
                 "command-code",
@@ -373,6 +396,15 @@ mod tests {
         assert!(matches(&r, "hermes", &env, "/data/hermes/state.db"));
         let skipped = r.get("kilo").unwrap().session_patterns(&env).unwrap();
         assert_eq!(skipped.last().unwrap(), &("${KILO_DB}", None));
+    }
+
+    #[test]
+    fn lists_the_variables_paths_use() {
+        let names = Registry::builtin().unwrap().variables();
+        for name in ["HOME", "CLAUDE_CONFIG_DIR", "XDG_DATA_HOME", "KILO_DB"] {
+            assert!(names.contains(name), "{name}");
+        }
+        assert!(names.iter().all(|name| !name.is_empty()));
     }
 
     #[test]

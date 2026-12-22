@@ -49,9 +49,9 @@ fn init_creates_private_files_and_is_repeatable() {
     let second = stdout(&memoryd(h, &["init"]));
     assert!(second.contains("kept"), "{second}");
     let status = stdout(&memoryd(h, &["status"]));
-    assert!(status.contains("schema v1"), "{status}");
+    assert!(status.contains("schema v2"), "{status}");
     assert!(status.contains("sessions  0"), "{status}");
-    assert!(status.contains("backup    never"), "{status}");
+    assert!(status.contains("synced    never"), "{status}");
 }
 
 #[test]
@@ -94,9 +94,9 @@ fn init_accepts_a_bare_config_file_name() {
 fn errors_are_reported() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
-    let scan = memoryd(h, &["scan"]);
-    assert!(!scan.status.success());
-    assert!(String::from_utf8_lossy(&scan.stderr).contains("stage 2"));
+    let serve = memoryd(h, &["serve"]);
+    assert!(!serve.status.success());
+    assert!(String::from_utf8_lossy(&serve.stderr).contains("stage 2B"));
 
     let bad = h.join("bad.toml");
     std::fs::write(&bad, "[storag]\n").unwrap();

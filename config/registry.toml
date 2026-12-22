@@ -27,9 +27,11 @@ format = "claude-jsonl"
 sessions = [
     "${CLAUDE_CONFIG_DIR:-~/.claude}/projects/*/*.jsonl",
     "${CLAUDE_CONFIG_DIR:-~/.claude}/projects/*/*/subagents/*.jsonl",
+    "${CLAUDE_CONFIG_DIR:-~/.claude}/projects/*/*/subagents/workflows/*/agent-*.jsonl",
     # Some older installs.
     "~/.config/claude/projects/*/*.jsonl",
     "~/.config/claude/projects/*/*/subagents/*.jsonl",
+    "~/.config/claude/projects/*/*/subagents/workflows/*/agent-*.jsonl",
 ]
 exclude = ["*.orphaned-*.jsonl"]
 detect = ["${CLAUDE_CONFIG_DIR:-~/.claude}"]

@@ -1,51 +1,87 @@
 //! Adapters turn one tool's on-disk format into the common schema.
 //!
-//! One file per format. Adapters only read, and the ingest loop catches their
-//! errors and panics, so a broken adapter cannot stop the others. The first one
-//! (Claude Code) arrives in stage 2.
+//! One file per format. Adapters only read, and `sync` catches their errors and
+//! panics, so a broken adapter cannot stop the others.
 
-use std::path::{Path, PathBuf};
+pub mod claude;
+pub mod sqlite;
+
+use std::path::PathBuf;
 
 use anyhow::Result;
 
 pub trait Adapter: Send + Sync {
-    /// The registry `format` this adapter reads.
-    fn format(&self) -> &'static str;
-
     /// Bump when parsing changes, so unchanged files are ingested again.
     fn version(&self) -> u32;
 
-    /// Files besides `primary` that belong to the same source unit (sidecar
-    /// files, SQLite `-wal`). A change to any of them means a re-read.
-    fn companions(&self, _primary: &Path) -> Vec<PathBuf> {
-        Vec::new()
-    }
+    /// The sessions in `files`, which are every match of one tool's registry
+    /// patterns. Reads no more than it needs to name and fingerprint them.
+    fn list(&self, files: &[PathBuf]) -> Result<Vec<SessionRef>>;
 
-    /// Parses one source unit. SQLite-backed tools return many sessions.
-    fn parse(&self, primary: &Path) -> Result<Vec<ParsedSession>>;
+    /// Reads one session, handing each message to `sink` as it is read.
+    fn load(&self, session: &SessionRef, sink: &mut dyn Sink) -> Result<Loaded>;
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct ParsedSession {
-    /// The tool's own session id, stable even if the file moves.
+/// The adapter for a registry `format`, if there is one yet.
+pub fn for_format(format: &str) -> Option<&'static dyn Adapter> {
+    match format {
+        "claude-jsonl" => Some(&claude::ClaudeCode),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionRef {
+    /// The tool's own session id, stable even if the files move.
     pub external_id: String,
     pub parent_external_id: Option<String>,
-    pub cwd: Option<PathBuf>,
+    pub files: Vec<PathBuf>,
+    /// Changes when the session does.
+    pub fingerprint: String,
+}
+
+/// Receives a session while an adapter reads it.
+pub trait Sink {
+    /// A directory the session ran in. All of them are reported before the
+    /// first message, so an excluded project's text is never written; the
+    /// first is where the session started. An error means the session must not
+    /// be stored: the adapter stops and returns it.
+    fn cwd(&mut self, dir: &str) -> Result<()>;
+    fn message(&mut self, message: Message) -> Result<()>;
+    fn file(&mut self, touch: FileTouch) -> Result<()>;
+}
+
+/// What is known about a session once it has been read.
+#[derive(Debug, Default, PartialEq)]
+pub struct Loaded {
     pub title: Option<String>,
-    /// Unix milliseconds.
-    pub started_at: Option<i64>,
-    pub ended_at: Option<i64>,
-    pub messages: Vec<Message>,
-    pub files: Vec<FileTouch>,
+    /// Records that could not be read.
+    pub skipped: u32,
+    /// Where the first of them is: a position, never content.
+    pub skipped_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Message {
+    /// The tool's id for this message, the same in copies of the session.
+    pub id: Option<String>,
+    /// File, line and block, which identify it when there is no id.
+    pub position: (usize, u64, usize),
     pub role: Role,
     pub kind: Kind,
     pub tool_name: Option<String>,
-    pub content: String,
+    pub content: Content,
+    /// Unix milliseconds.
     pub created_at: Option<i64>,
+    /// The user rewound past it.
+    pub undone: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Content {
+    Text(String),
+    /// A tool call's arguments.
+    Json(serde_json::Value),
 }
 
 #[derive(Debug, Clone, PartialEq)]

@@ -1,0 +1,691 @@
+//! The plan's rules for stage 2A, checked through the built binary on synthetic
+//! Claude Code histories in a throwaway HOME. Fake secrets are assembled at run
+//! time, so no token-shaped string is committed.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Write};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, SystemTime};
+
+use memoryd::db::{Counts, SessionInfo, Store};
+use rusqlite::Connection;
+use rusqlite::types::ValueRef;
+use serde_json::{Value, json};
+
+const MEMORYD: &str = env!("CARGO_BIN_EXE_memoryd");
+
+struct Home(tempfile::TempDir);
+
+impl Home {
+    fn new() -> Home {
+        Home(tempfile::tempdir().unwrap())
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(MEMORYD);
+        command.args(args).env_clear().env("HOME", self.path());
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command(args).output().unwrap()
+    }
+
+    /// Runs memoryd, which must succeed, and returns what it printed.
+    fn ok(&self, args: &[&str]) -> String {
+        success(self.run(args))
+    }
+
+    fn data(&self) -> PathBuf {
+        self.path().join(".local/share/memoryd")
+    }
+
+    fn database(&self) -> PathBuf {
+        self.data().join("memory.db")
+    }
+
+    fn config(&self, text: &str) {
+        let dir = self.path().join(".config/memoryd");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("config.toml"), text).unwrap();
+    }
+
+    /// A git repository under `~/code`.
+    fn project(&self, name: &str) -> PathBuf {
+        let dir = self.path().join("code").join(name);
+        fs::create_dir_all(dir.join(".git")).unwrap();
+        dir
+    }
+
+    /// Where Claude Code would write the session `id` run in `cwd`.
+    fn transcript(&self, cwd: &Path, id: &str) -> PathBuf {
+        let folder: String = cwd
+            .to_string_lossy()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let dir = self.path().join(".claude/projects").join(folder);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join(format!("{id}.jsonl"))
+    }
+
+    fn session(&self, cwd: &Path, id: &str, records: &[Value]) -> PathBuf {
+        let path = self.transcript(cwd, id);
+        write_records(&path, records);
+        path
+    }
+
+    fn subagent(&self, cwd: &Path, id: &str, agent: &str, records: &[Value]) -> PathBuf {
+        let dir = self.transcript(cwd, id).with_extension("").join("subagents");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("agent-{agent}.jsonl"));
+        write_records(&path, records);
+        path
+    }
+
+    fn store(&self) -> Store {
+        Store::open(&self.database()).unwrap()
+    }
+
+    fn counts(&self) -> Counts {
+        self.store().counts().unwrap()
+    }
+
+    fn sessions(&self) -> Vec<SessionInfo> {
+        self.store().sessions().unwrap()
+    }
+
+    fn query(&self, sql: &str) -> i64 {
+        let conn = Connection::open(self.database()).unwrap();
+        conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    /// Whether `text` is in the data folder, ignoring case: in the bytes of its
+    /// files, in a row of the database or among the search index's words. (A
+    /// long value can straddle two pages, where a byte search would miss it.)
+    fn data_contains(&self, text: &str) -> bool {
+        let needle = text.to_ascii_lowercase();
+        // The files first: opening the database may rewrite its log.
+        let mut bytes = Vec::new();
+        for entry in fs::read_dir(self.data()).unwrap() {
+            bytes.extend(fs::read(entry.unwrap().path()).unwrap());
+            bytes.push(0);
+        }
+        bytes.make_ascii_lowercase();
+        bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+            || self.rows().to_ascii_lowercase().contains(&needle)
+    }
+
+    /// Every value in every table, and every word in the message index.
+    fn rows(&self) -> String {
+        let conn = Connection::open(self.database()).unwrap();
+        conn.execute_batch("CREATE VIRTUAL TABLE temp.words USING fts5vocab(main, messages_fts, 'row')")
+            .unwrap();
+        let mut tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND sql NOT LIKE '%VIRTUAL%'")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        tables.push("temp.words".to_string());
+        let mut text = String::new();
+        for table in tables {
+            let mut statement = conn.prepare(&format!("SELECT * FROM {table}")).unwrap();
+            let columns = statement.column_count();
+            let mut rows = statement.query([]).unwrap();
+            while let Some(row) = rows.next().unwrap() {
+                for column in 0..columns {
+                    let value = match row.get_ref(column).unwrap() {
+                        ValueRef::Text(v) | ValueRef::Blob(v) => {
+                            String::from_utf8_lossy(v).into_owned()
+                        }
+                        other => format!("{other:?}"),
+                    };
+                    text.push_str(&value);
+                    text.push('\n');
+                }
+            }
+        }
+        text
+    }
+
+    /// Contents and modification times of every file under `~/.claude`.
+    fn sources(&self) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime)> {
+        let mut found = BTreeMap::new();
+        let mut folders = vec![self.path().join(".claude")];
+        while let Some(folder) = folders.pop() {
+            for entry in fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    folders.push(path);
+                } else {
+                    let modified = fs::metadata(&path).unwrap().modified().unwrap();
+                    let bytes = fs::read(&path).unwrap_or_default();
+                    found.insert(path, (bytes, modified));
+                }
+            }
+        }
+        found
+    }
+}
+
+fn success(output: Output) -> String {
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn write_records(path: &Path, records: &[Value]) {
+    let text: String = records.iter().map(|r| r.to_string() + "\n").collect();
+    fs::write(path, text).unwrap();
+}
+
+fn append(path: &Path, record: &Value) {
+    let mut file = OpenOptions::new().append(true).open(path).unwrap();
+    writeln!(file, "{record}").unwrap();
+}
+
+fn record(kind: &str, uuid: &str, parent: Option<&str>, cwd: &Path, content: Value) -> Value {
+    json!({
+        "type": kind, "uuid": uuid, "parentUuid": parent, "cwd": cwd,
+        "timestamp": "2026-12-01T10:00:00.000Z",
+        "message": {"role": kind, "content": content},
+    })
+}
+
+fn user(uuid: &str, parent: Option<&str>, cwd: &Path, text: &str) -> Value {
+    record("user", uuid, parent, cwd, json!(text))
+}
+
+fn assistant(uuid: &str, parent: &str, cwd: &Path, text: &str) -> Value {
+    let content = json!([{"type": "text", "text": text}]);
+    record("assistant", uuid, Some(parent), cwd, content)
+}
+
+fn tool_call(uuid: &str, parent: &str, cwd: &Path, name: &str, input: Value) -> Value {
+    let content = json!([{"type": "tool_use", "id": format!("call-{uuid}"), "name": name, "input": input}]);
+    record("assistant", uuid, Some(parent), cwd, content)
+}
+
+/// The result of the call made by `parent`.
+fn tool_result(uuid: &str, parent: &str, cwd: &Path, output: &str) -> Value {
+    let content = json!([{"type": "tool_result", "tool_use_id": format!("call-{parent}"), "content": output}]);
+    record("user", uuid, Some(parent), cwd, content)
+}
+
+/// Two sessions in two projects, one with a subagent.
+fn small_history(home: &Home) {
+    let app = home.project("app");
+    home.session(
+        &app,
+        "aaaa1111",
+        &[
+            user("u1", None, &app, "zebracorn: why does the build fail?"),
+            assistant("a1", "u1", &app, "The linker is missing."),
+        ],
+    );
+    home.subagent(
+        &app,
+        "aaaa1111",
+        "f00d",
+        &[user("s1", None, &app, "quokkaflux: search the logs")],
+    );
+    let web = home.project("web");
+    home.session(
+        &web,
+        "bbbb2222",
+        &[user("w1", None, &web, "narwhal: add a login page")],
+    );
+}
+
+#[test]
+fn syncs_once_and_then_only_what_changed() {
+    let home = Home::new();
+    small_history(&home);
+    let before = home.sources();
+
+    let first = home.ok(&["sync"]);
+    assert!(first.contains("loaded    3 sessions (4 messages), 0 unchanged"), "{first}");
+    let second = home.ok(&["sync"]);
+    assert!(second.contains("loaded    0 sessions (0 messages), 3 unchanged"), "{second}");
+    assert_eq!(home.sources(), before, "sources are only read");
+
+    let app = home.project("app");
+    let path = home.transcript(&app, "aaaa1111");
+    append(&path, &user("u2", Some("a1"), &app, "Install it."));
+    let third = home.ok(&["sync"]);
+    assert!(third.contains("loaded    1 session (3 messages), 2 unchanged"), "{third}");
+    let counts = home.counts();
+    assert_eq!((counts.sessions, counts.messages, counts.projects), (3, 5, 2));
+
+    let status = home.ok(&["status"]);
+    assert!(status.contains("sessions  3 (1 of them subagents), 5 messages"), "{status}");
+    assert!(!status.contains("synced    never"), "{status}");
+}
+
+#[test]
+fn subagents_link_to_their_parent_and_projects_are_repositories() {
+    let home = Home::new();
+    small_history(&home);
+    home.ok(&["sync"]);
+    let sessions = home.sessions();
+    let agent = sessions.iter().find(|s| s.external_id == "aaaa1111/f00d").unwrap();
+    assert_eq!(agent.parent_external_id.as_deref(), Some("aaaa1111"));
+    assert_eq!(agent.tool, "claude-code");
+    let app = home.project("app");
+    assert_eq!(agent.project.as_deref(), app.to_str());
+    let parent = sessions.iter().find(|s| s.external_id == "aaaa1111").unwrap();
+    assert_eq!(parent.title.as_deref(), Some("zebracorn: why does the build fail?"));
+}
+
+#[test]
+fn planted_secrets_reach_no_file() {
+    let home = Home::new();
+    // Each secret has a core of its own, with letters no hash contains.
+    let core = |seed: &str, len: usize| seed.chars().cycle().take(len).collect::<String>();
+    let github = format!("ghp_{}", core("Zq7Xw9Kv", 36));
+    let anthropic = format!("sk-ant-api03-{}", core("Yr5Tm2Ng", 40));
+    let password = core("Wp8!hJ4k-", 20);
+    let bearer = core("Vz3Lq6Rs", 32);
+    let boundary = format!("glpat-{}", core("Uk4Hg8Ms", 20));
+    let key_body = core("Tm9Gw2Pz", 64);
+    let url_password = core("Sx7Ny5Qj", 16);
+    let path_token = format!("ghs_{}", core("Ro2Vk8Wt", 36));
+    let dir_token = format!("ghu_{}", core("Pj6Xz3Ht", 36));
+    let title_password = core("Nh4Kv9Zq", 16);
+    let cores = [
+        &github[4..],
+        &anthropic[13..],
+        &password,
+        &bearer,
+        &boundary[6..],
+        &key_body[..32],
+        &url_password,
+        &path_token[4..],
+        &dir_token[4..],
+        &title_password,
+    ];
+
+    // The folder name itself holds a token.
+    let app = home.project(&format!("app-{dir_token}"));
+    let begin = format!("-----BEGIN {}-----", "OPENSSH PRIVATE KEY");
+    let end = format!("-----END {}-----", "OPENSSH PRIVATE KEY");
+    // The secret straddles the point where long output is cut.
+    let long = format!("{}{boundary}{}", "x ".repeat(2040), " y".repeat(3000));
+    home.session(
+        &app,
+        "cccc3333",
+        &[
+            user("u1", None, &app, &format!("deploy with {github} and keep kiwimarker")),
+            assistant("a1", "u1", &app, &format!("Using {anthropic} now.")),
+            tool_call(
+                "a2",
+                "a1",
+                &app,
+                "Bash",
+                json!({"command": format!("export API_KEY={password}"),
+                       "env": {"DB_PASSWORD": password.clone()},
+                       "header": format!("Authorization: Bearer {bearer}")}),
+            ),
+            tool_result("r2", "a2", &app, &long),
+            tool_call("a3", "r2", &app, "Bash", json!({"command": "cat key"})),
+            tool_result("r3", "a3", &app, &format!("{begin}\n{key_body}\n{end}")),
+            tool_call(
+                "a4",
+                "r3",
+                &app,
+                "Read",
+                json!({"file_path": format!("/tmp/{path_token}/notes.txt")}),
+            ),
+            json!({"type": "custom-title",
+                   "customTitle": format!("db postgres://me:{title_password}@host/x")}),
+            json!({"type": "queue-operation", "operation": "remove",
+                   "content": format!("use {github}"), "cwd": app}),
+        ],
+    );
+    home.subagent(
+        &app,
+        "cccc3333",
+        "beef",
+        &[user("s1", None, &app, &format!("check postgres://u:{url_password}@db/x"))],
+    );
+
+    home.ok(&["init"]);
+    let out = home.ok(&["sync"]);
+    assert!(out.contains("loaded    2 sessions"), "{out}");
+    for secret in cores {
+        assert!(!home.data_contains(secret), "{secret} reached disk");
+    }
+    // The text around them was stored.
+    assert!(home.data_contains("kiwimarker"));
+    assert!(home.data_contains("[redacted]"));
+    assert!(home.data_contains("bytes cut"));
+    assert_eq!(home.query("SELECT count(*) FROM messages"), 9);
+}
+
+#[test]
+fn new_rules_redact_what_is_already_stored() {
+    let home = Home::new();
+    let app = home.project("app");
+    let code = format!("ACME-{}", "zqxjk".repeat(2));
+    let path = home.session(&app, "dddd4444", &[user("u1", None, &app, &code)]);
+    home.ok(&["sync"]);
+    assert!(home.data_contains(&code));
+
+    // The source is gone, so only the stored copy can be redacted.
+    fs::remove_file(path).unwrap();
+    home.config("[privacy]\nredact_patterns = ['ACME-[a-z]+']\n");
+    let out = home.ok(&["sync"]);
+    assert!(out.contains("redacted  "), "{out}");
+    assert!(!home.data_contains("zqxjk"));
+    assert_eq!(home.counts().messages, 1);
+}
+
+#[test]
+fn only_forget_deletes() {
+    let home = Home::new();
+    let app = home.project("app");
+    let records = [
+        user("u1", None, &app, "first"),
+        assistant("a1", "u1", &app, "second"),
+        user("u2", Some("a1"), &app, "third"),
+        assistant("a2", "u2", &app, "fourth"),
+    ];
+    let path = home.session(&app, "eeee5555", &records);
+    home.ok(&["sync"]);
+
+    write_records(&path, &records[..2]);
+    home.ok(&["sync"]);
+    assert_eq!(home.query("SELECT count(*) FROM messages"), 4);
+    assert_eq!(home.query("SELECT count(*) FROM messages WHERE undone = 1"), 2);
+
+    fs::remove_file(&path).unwrap();
+    home.ok(&["sync"]);
+    assert_eq!(home.query("SELECT count(*) FROM messages"), 4);
+    assert_eq!(home.counts().sessions, 1);
+}
+
+#[test]
+fn rewound_messages_are_kept_and_marked() {
+    let home = Home::new();
+    let app = home.project("app");
+    let records = [
+        user("u1", None, &app, "start"),
+        assistant("a1", "u1", &app, "ready"),
+        user("u2", Some("a1"), &app, "first try"),
+        user("u3", Some("a1"), &app, "second try"),
+    ];
+    home.session(&app, "abab1212", &records);
+    home.ok(&["sync"]);
+    assert_eq!(home.query("SELECT count(*) FROM messages WHERE undone = 1"), 1);
+    assert_eq!(home.query("SELECT count(*) FROM messages"), 4);
+}
+
+#[test]
+fn forget_purges_everything_and_nothing_comes_back() {
+    let home = Home::new();
+    small_history(&home);
+    let app = home.project("app");
+    // A fork of aaaa1111: the same first messages, then its own.
+    home.session(
+        &app,
+        "ffff6666",
+        &[
+            user("u1", None, &app, "zebracorn: why does the build fail?"),
+            assistant("a1", "u1", &app, "The linker is missing."),
+            user("f1", Some("a1"), &app, "pangolin: try another linker"),
+        ],
+    );
+    home.ok(&["sync"]);
+    let before = home.sources();
+    for marker in ["zebracorn", "quokkaflux", "pangolin"] {
+        assert!(home.data_contains(marker), "{marker}");
+    }
+
+    // Without --yes, nothing answering means no.
+    let asked = home.ok(&["forget", "aaaa"]);
+    assert!(asked.contains("Delete 2 sessions?"), "{asked}");
+    assert!(asked.contains("ffff6666"), "lists the fork: {asked}");
+    assert!(asked.contains("Nothing was deleted."), "{asked}");
+    assert_eq!(home.counts().sessions, 4);
+
+    let done = home.ok(&["forget", "claude-code:aaaa1111", "--yes", "--copies"]);
+    assert!(done.contains("Deleted 3 sessions (6 messages)"), "{done}");
+    for marker in ["zebracorn", "quokkaflux", "pangolin", "linker"] {
+        assert!(!home.data_contains(marker), "{marker} survived");
+    }
+    assert!(home.data_contains("narwhal"));
+    let again = home.ok(&["sync"]);
+    assert!(again.contains("loaded    0 sessions"), "{again}");
+    assert!(again.contains("skipped   0 excluded, 3 forgotten"), "{again}");
+    assert_eq!(home.counts().sessions, 1);
+    assert_eq!(home.sources(), before, "the tool's files are untouched");
+    assert_eq!(
+        home.query("SELECT count(*) FROM tombstones WHERE length(hash) <> 64 OR hash GLOB '*[^0-9a-f]*'"),
+        0,
+        "tombstones are hashes"
+    );
+
+    // A later resume carries the forgotten messages back in a new file.
+    home.session(
+        &app,
+        "gggg7777",
+        &[
+            user("u1", None, &app, "zebracorn: why does the build fail?"),
+            user("g1", Some("u1"), &app, "wombat: continue"),
+        ],
+    );
+    home.ok(&["sync"]);
+    assert!(home.data_contains("wombat"));
+    assert!(!home.data_contains("zebracorn"));
+}
+
+#[test]
+fn a_kept_fork_keeps_its_copies() {
+    let home = Home::new();
+    let app = home.project("app");
+    let shared = [user("u1", None, &app, "shared start")];
+    home.session(&app, "aaaa0000", &shared);
+    home.session(
+        &app,
+        "bbbb0000",
+        &[shared[0].clone(), user("u2", Some("u1"), &app, "fork only")],
+    );
+    home.ok(&["sync"]);
+    let out = home.ok(&["forget", "aaaa", "--yes"]);
+    assert!(out.contains("Deleted 1 session (1 message)"), "{out}");
+    assert!(out.contains("--copies"), "{out}");
+    home.ok(&["sync"]);
+    assert_eq!(home.query("SELECT count(*) FROM messages"), 2);
+}
+
+#[test]
+fn forget_picks_sessions_by_id_or_folder() {
+    let home = Home::new();
+    small_history(&home);
+    let app = home.project("app");
+    home.session(&app, "aaaa9999", &[user("x1", None, &app, "another")]);
+    home.ok(&["sync"]);
+
+    let list = home.ok(&["forget"]);
+    assert!(list.contains("claude-code:aaaa1111 "), "{list}");
+    assert!(list.contains("claude-code:bbbb2222 "), "{list}");
+    assert!(!list.contains("f00d"), "subagents follow their parent: {list}");
+
+    for (query, error) in [
+        ("zzzz", "no stored session"),
+        ("aaaa", "matches 3 sessions"),
+        ("", "can't be empty"),
+    ] {
+        let out = home.run(&["forget", query, "--yes"]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(error), "{query:?}");
+    }
+    assert_eq!(home.counts().sessions, 4);
+
+    let code = home.path().join("code/web");
+    let out = home.ok(&["forget", "--dir", code.to_str().unwrap(), "--yes"]);
+    assert!(out.contains("Deleted 1 session (1 message)"), "{out}");
+    assert_eq!(home.counts().sessions, 3);
+}
+
+#[test]
+fn a_reader_holding_the_log_delays_the_purge() {
+    let home = Home::new();
+    small_history(&home);
+    home.ok(&["sync"]);
+
+    let reader = Connection::open(home.database()).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let count: i64 = reader
+        .query_row("SELECT count(*) FROM messages", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 4);
+
+    let forget = home.run(&["forget", "bbbb", "--yes"]);
+    assert!(!forget.status.success(), "the log still holds the text");
+    let status = home.ok(&["status"]);
+    assert!(status.contains("purge     pending"), "{status}");
+
+    drop(reader);
+    home.ok(&["sync"]);
+    assert!(!home.data_contains("narwhal"));
+    assert!(!home.ok(&["status"]).contains("purge"));
+}
+
+#[test]
+fn excluded_projects_are_never_stored() {
+    let home = Home::new();
+    let private = home.project("private");
+    home.session(
+        &private,
+        "cafe0001",
+        &[user("p1", None, &private, "xylophonic secret plans")],
+    );
+    let app = home.project("app");
+    home.session(&app, "cafe0002", &[user("u1", None, &app, "public work")]);
+    home.config("[privacy]\nexclude_projects = [\"~/code/private/**\"]\n");
+
+    for _ in 0..2 {
+        let out = home.ok(&["sync"]);
+        assert!(out.contains("skipped   1 excluded, 0 forgotten"), "{out}");
+    }
+    assert!(!home.data_contains("xylophonic"));
+    assert_eq!(home.counts().sessions, 1);
+
+    home.config("[privacy]\nexclude_projects = [\"~/code/**\"]\n");
+    let out = home.ok(&["sync"]);
+    assert!(out.contains("1 session from excluded projects still stored"), "{out}");
+}
+
+#[test]
+fn credentials_are_never_opened() {
+    let home = Home::new();
+    small_history(&home);
+    let claude = home.path().join(".claude");
+    let app = home.project("app");
+    let folder = home.transcript(&app, "aaaa1111").parent().unwrap().to_path_buf();
+    for file in [
+        claude.join(".credentials.json"),
+        claude.join("auth.json"),
+        folder.join(".credentials.json"),
+    ] {
+        fs::write(&file, "{\"token\": \"marmaladecredential\"}").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let out = home.ok(&["sync"]);
+    assert!(!out.contains("problems"), "{out}");
+    assert!(!home.data_contains("marmaladecredential"));
+}
+
+#[test]
+fn one_sync_at_a_time() {
+    let home = Home::new();
+    small_history(&home);
+    home.ok(&["init"]);
+    let lock = memoryd::lock::acquire(&home.data()).unwrap();
+    let spawn = || {
+        home.command(&["sync"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let mut children = [spawn(), spawn()];
+    thread::sleep(Duration::from_millis(500));
+    for child in &mut children {
+        assert!(child.try_wait().unwrap().is_none(), "waits for the lock");
+    }
+    assert_eq!(home.counts().sessions, 0);
+
+    drop(lock);
+    let outputs = children.map(|child| success(child.wait_with_output().unwrap()));
+    let loaded = |n: &str| outputs.iter().filter(|out| out.contains(n)).count();
+    assert_eq!(loaded("loaded    3 sessions"), 1, "{outputs:?}");
+    assert_eq!(loaded("loaded    0 sessions"), 1, "{outputs:?}");
+}
+
+#[test]
+fn init_records_where_the_sources_are() {
+    let home = Home::new();
+    let app = home.project("app");
+    let moved = home.path().join("elsewhere");
+    let dir = moved.join("projects/-app");
+    fs::create_dir_all(&dir).unwrap();
+    write_records(&dir.join("abcd0001.jsonl"), &[user("u1", None, &app, "moved")]);
+
+    let init = home
+        .command(&["init"])
+        .env("CLAUDE_CONFIG_DIR", &moved)
+        .output()
+        .unwrap();
+    assert!(success(init).contains("keeps its copy"));
+    // An agent's environment lacks the variable.
+    let out = home.ok(&["sync"]);
+    assert!(out.contains("loaded    1 session "), "{out}");
+}
+
+#[test]
+fn a_large_transcript_is_streamed() {
+    let home = Home::new();
+    let app = home.project("big");
+    let path = home.transcript(&app, "b16b0001");
+    // 200 MB of tool output in records of 1 MB.
+    let output = "compiling module: ok\n".repeat(50_000);
+    let mut file = BufWriter::new(File::create(&path).unwrap());
+    writeln!(file, "{}", user("u0", None, &app, "run the build")).unwrap();
+    for i in 0..200 {
+        let call = format!("c{i}");
+        let parent = if i == 0 { "u0".to_string() } else { format!("r{}", i - 1) };
+        let input = json!({"command": "make"});
+        writeln!(file, "{}", tool_call(&call, &parent, &app, "Bash", input)).unwrap();
+        writeln!(file, "{}", tool_result(&format!("r{i}"), &call, &app, &output)).unwrap();
+    }
+    file.flush().unwrap();
+    drop(file);
+    assert!(fs::metadata(&path).unwrap().len() > 200 * 1024 * 1024);
+
+    // 160 MB of address space: less than the file, so it can't be held whole.
+    let out = Command::new("/bin/sh")
+        .args(["-c", "ulimit -v 163840 && exec \"$0\" \"$@\"", MEMORYD, "sync"])
+        .env_clear()
+        .env("HOME", home.path())
+        .output()
+        .unwrap();
+    let out = success(out);
+    assert!(out.contains("loaded    1 session (401 messages)"), "{out}");
+}
