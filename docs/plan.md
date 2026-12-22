@@ -1,7 +1,7 @@
-# Plan (revision 2, for approval)
+# Plan (revision 2)
 
-Nothing below is built. Stage 1 (skeleton, config, schema and the session probe)
-is done. Once approved, this replaces the README roadmap and the proposals in
+Approved. Stage 1 (skeleton, config, schema and the session probe) and 2A are
+built; nothing after 2A is. This replaces the README roadmap and the proposals in
 [architecture.md](architecture.md). Updated 2026-12-22 with your review.
 
 **Recommendation:** build it, but keep it narrow. Read the history your agents
@@ -112,8 +112,10 @@ is SQLite's scratch index and holds no data.
 
 A plain read-only open of a cleanly closed database would also create an empty
 `-wal` (tested with SQLite 3.55, the version memoryd bundles). So when there is
-no `-wal`, memoryd opens the database with `immutable=1`, which writes nothing,
-and reads it again normally if the tool starts writing meanwhile.
+no `-wal` or rollback journal with anything in it, memoryd opens the database
+with `immutable=1`, which writes nothing. That mode ignores writers, so the
+files (size, inode, and modification and change times) are checked before and
+after; if anything changed, the read is thrown away and redone with `mode=ro`.
 
 ## Rules
 
@@ -227,9 +229,9 @@ into local SQLite. Its README mentions no MCP server, it keeps unredacted copies
 of source files unless `CASS_RAW_MIRROR=0`, it doesn't mention Kilo, and its
 license has an OpenAI/Anthropic rider.
 
-## For you to confirm
+## My choices in this revision
 
-New in this revision, and my choices rather than yours:
+New in revision 2, proposed by me rather than you:
 
 1. Messages that a tool's undo removes are kept, but hidden from search unless
    asked.
