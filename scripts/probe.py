@@ -144,6 +144,8 @@ FIELDS = DATA_CONTAINERS | words("""
     selectedOptions spawnIndex spawnToolCallId state streamed subAgentCount
     thinkingCollapseState thinkingOpen tools truncationId userError validation
     validationErrors whyOpen additions deletions
+    contextLength isBuiltIn isFork parentLastUuid parentSessionId
+    requestNonInteractive requestShape spawnDepth toolUseId
 """)
 
 VALUES = words("""
@@ -156,6 +158,7 @@ VALUES = words("""
     summary attachment progress queue-operation file-history-snapshot custom-title
     ai-title last-prompt agent-name agent-color agent-setting mode permission-mode
     pr-link worktree-state header meta compact_boundary microcompact_boundary
+    fork-context-ref
     init api_error stop_hook_summary turn_duration informational local_command
     away_summary server_tool_use web_search_tool_result web_fetch_tool_result
     tool_reference success error_max_turns error_during_execution
