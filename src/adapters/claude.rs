@@ -436,7 +436,8 @@ fn hash(text: &str) -> u64 {
 /// A tool call seen earlier in the file.
 struct Call {
     name: String,
-    reads_instructions: bool,
+    /// Its result would repeat the text of an instruction file.
+    on_instructions: bool,
 }
 
 /// The second pass over one file.
@@ -587,7 +588,7 @@ impl Reader<'_> {
         let call = result["tool_use_id"]
             .as_str()
             .and_then(|id| self.calls.get(id));
-        if call.is_some_and(|call| call.reads_instructions) {
+        if call.is_some_and(|call| call.on_instructions) {
             return Ok(());
         }
         let text = block_text(&result["content"]);
@@ -656,7 +657,7 @@ impl Reader<'_> {
         if let Some(id) = call["id"].as_str() {
             let entry = Call {
                 name: name.to_string(),
-                reads_instructions: instructions && action == Some(Action::Read),
+                on_instructions: instructions,
             };
             self.calls.insert(id.to_string(), entry);
         }
@@ -855,6 +856,21 @@ mod tests {
         assert_eq!(loaded.title.as_deref(), Some("Fix the build"));
         assert_eq!(sink.files.len(), 1);
         assert_eq!(sink.cwds, ["/p"]);
+    }
+
+    #[test]
+    fn instruction_files_are_named_but_not_copied() {
+        let call = json!({"type": "tool_use", "id": "t1", "name": "Edit",
+                          "input": {"file_path": "/p/AGENTS.md", "new_string": "RULES"}});
+        // An edit's result quotes the file.
+        let result = json!([{"type": "tool_result", "tool_use_id": "t1", "content": "1 RULES"}]);
+        let (sink, _) = load(&[
+            user("u1", None, json!("go")),
+            assistant("a1", "u1", call),
+            user("u2", Some("a1"), result),
+        ]);
+        let texts: Vec<String> = lines(&sink).into_iter().map(|l| l.2).collect();
+        assert_eq!(texts, ["go", r#"{"file_path":"/p/AGENTS.md"}"#]);
     }
 
     #[test]
