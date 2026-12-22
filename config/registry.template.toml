@@ -1,0 +1,19 @@
+# Your changes to memoryd's tool registry. `memoryd tools` shows the result.
+#
+# Reuse a built-in id to change that tool; only the keys you set are replaced.
+#
+# [[tool]]
+# id = "claude-code"
+# sessions = ["/mnt/data/claude/projects/*/*.jsonl"]
+#
+# [[tool]]
+# id = "kilo-legacy"
+# enabled = false
+#
+# A new tool needs id, name, format and sessions. `format` must name an adapter.
+#
+# [[tool]]
+# id = "my-agent"
+# name = "My Agent"
+# format = "claude-jsonl"
+# sessions = ["~/.my-agent/sessions/*.jsonl"]
