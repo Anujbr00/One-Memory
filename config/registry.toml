@@ -109,3 +109,80 @@ sessions = [
     "${FREEBUFF_CONFIG_DIR:-~/.config/manicode}/projects/*/chats/*/chat-messages.json",
 ]
 detect = ["${FREEBUFF_CONFIG_DIR:-~/.config/manicode}"]
+
+# github.com/google-gemini/gemini-cli, packages/core/src/config/storage.ts and
+# services/chatRecordingService.ts. GEMINI_CLI_HOME replaces the home folder.
+# Subagent sessions sit one level deeper; older sessions are single .json files.
+[[tool]]
+id = "gemini"
+name = "Gemini CLI"
+format = "gemini-chat"
+sessions = [
+    "${GEMINI_CLI_HOME:-~}/.gemini/tmp/*/chats/*.jsonl",
+    "${GEMINI_CLI_HOME:-~}/.gemini/tmp/*/chats/*.json",
+    "${GEMINI_CLI_HOME:-~}/.gemini/tmp/*/chats/*/*.jsonl",
+]
+detect = ["${GEMINI_CLI_HOME:-~}/.gemini"]
+
+# Google Antigravity (app, IDE and CLI) also writes under ~/.gemini. Google
+# publishes no schema; this layout comes from third-party readers. Each
+# conversation has a JSONL transcript and a database of protobuf steps.
+[[tool]]
+id = "antigravity"
+name = "Google Antigravity"
+format = "antigravity"
+sessions = [
+    "~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl",
+    "~/.gemini/antigravity-ide/brain/*/.system_generated/logs/transcript.jsonl",
+    "~/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript.jsonl",
+    "~/.gemini/antigravity/conversations/*.db",
+    "~/.gemini/antigravity-ide/conversations/*.db",
+    "~/.gemini/antigravity-cli/conversations/*.db",
+]
+detect = [
+    "~/.gemini/antigravity",
+    "~/.gemini/antigravity/conversations",
+    "~/.gemini/antigravity-ide",
+    "~/.gemini/antigravity-ide/conversations",
+    "~/.gemini/antigravity-cli",
+    "~/.gemini/antigravity-cli/conversations",
+]
+
+# github.com/NousResearch/hermes-agent, persistence/sqlite. One database per
+# profile; it also holds chats from messaging apps, not only coding sessions.
+[[tool]]
+id = "hermes"
+name = "Hermes Agent"
+format = "hermes-sqlite"
+sessions = [
+    "${HERMES_HOME:-~/.hermes}/state.db",
+    "${HERMES_HOME:-~/.hermes}/profiles/*/state.db",
+]
+detect = ["${HERMES_HOME:-~/.hermes}"]
+
+# github.com/zed-industries/zed, crates/agent/src/db.rs: the built-in agent's
+# threads, as zstd-compressed JSON. The second path is Flatpak's data folder.
+[[tool]]
+id = "zed"
+name = "Zed"
+format = "zed-sqlite"
+sessions = [
+    "${XDG_DATA_HOME:-~/.local/share}/zed/threads/threads.db",
+    "~/.var/app/dev.zed.Zed/data/zed/threads/threads.db",
+]
+detect = [
+    "${XDG_DATA_HOME:-~/.local/share}/zed",
+    "~/.var/app/dev.zed.Zed/data/zed",
+]
+
+# Zed's older "text threads", one JSON file each. Current Zed has removed the
+# feature; releases used the data folder, then the state folder.
+[[tool]]
+id = "zed-text"
+name = "Zed (text threads)"
+format = "zed-text"
+sessions = [
+    "${XDG_DATA_HOME:-~/.local/share}/zed/conversations/*.zed.json",
+    "${XDG_STATE_HOME:-~/.local/state}/zed/conversations/*.zed.json",
+    "~/.var/app/dev.zed.Zed/data/zed/conversations/*.zed.json",
+]

@@ -236,7 +236,12 @@ mod tests {
                 "kilo",
                 "kilo-legacy",
                 "command-code",
-                "freebuff"
+                "freebuff",
+                "gemini",
+                "antigravity",
+                "hermes",
+                "zed",
+                "zed-text"
             ]
         );
     }
@@ -279,6 +284,33 @@ mod tests {
                 "freebuff",
                 "/home/u/.config/manicode/projects/app/chats/2026-12-22T10-00-00.000Z/chat-messages.json",
             ),
+            (
+                "gemini",
+                "/home/u/.gemini/tmp/app/chats/session-2026-12-22T10-00-1a2b.jsonl",
+            ),
+            (
+                "gemini",
+                "/home/u/.gemini/tmp/app/chats/session-2025-10-01T10-00-1a2b.json",
+            ),
+            (
+                "gemini",
+                "/home/u/.gemini/tmp/app/chats/0199-parent/0199-child.jsonl",
+            ),
+            (
+                "antigravity",
+                "/home/u/.gemini/antigravity-cli/brain/0199/.system_generated/logs/transcript.jsonl",
+            ),
+            (
+                "antigravity",
+                "/home/u/.gemini/antigravity/conversations/0199.db",
+            ),
+            ("hermes", "/home/u/.hermes/state.db"),
+            ("hermes", "/home/u/.hermes/profiles/work/state.db"),
+            ("zed", "/home/u/.local/share/zed/threads/threads.db"),
+            (
+                "zed-text",
+                "/home/u/.local/share/zed/conversations/Fix the build - 1.zed.json",
+            ),
         ];
         for (id, path) in yes {
             assert!(matches(&r, id, &home, path), "{id} should match {path}");
@@ -302,6 +334,17 @@ mod tests {
                 "command-code",
                 "/home/u/.commandcode/projects/p/9f2.meta.json",
             ),
+            ("gemini", "/home/u/.gemini/tmp/app/logs.json"),
+            (
+                "antigravity",
+                "/home/u/.gemini/antigravity-cli/brain/0199/.system_generated/logs/transcript_full.jsonl",
+            ),
+            (
+                "antigravity",
+                "/home/u/.gemini/antigravity-cli/conversation_summaries.db",
+            ),
+            ("hermes", "/home/u/.hermes/sessions/sessions.json"),
+            ("zed", "/home/u/.local/share/zed/db/0-stable/db.sqlite"),
         ];
         for (id, path) in no {
             assert!(
@@ -318,11 +361,16 @@ mod tests {
             "HOME" => Some("/home/u".to_string()),
             "CODEX_HOME" => Some("/data/codex".to_string()),
             "XDG_DATA_HOME" => Some("/data/share".to_string()),
+            "GEMINI_CLI_HOME" => Some("/data/gemini".to_string()),
+            "HERMES_HOME" => Some("/data/hermes".to_string()),
             _ => None,
         };
         let path = "/data/codex/sessions/2026/12/22/rollout-x.jsonl";
         assert!(matches(&r, "codex", &env, path));
         assert!(matches(&r, "kilo", &env, "/data/share/kilo/kilo.db"));
+        let path = "/data/gemini/.gemini/tmp/app/chats/session-x.jsonl";
+        assert!(matches(&r, "gemini", &env, path));
+        assert!(matches(&r, "hermes", &env, "/data/hermes/state.db"));
         let skipped = r.get("kilo").unwrap().session_patterns(&env).unwrap();
         assert_eq!(skipped.last().unwrap(), &("${KILO_DB}", None));
     }
