@@ -115,7 +115,12 @@ Design points:
 ```sh
 cargo test
 cargo clippy --all-targets -- -D warnings
-python3 scripts/probe.py   # structure-only report of your session stores
+python3 scripts/probe.py > probe.txt   # structure-only report of your session stores
+python3 scripts/test_probe.py          # checks the probe leaks no names or text
 ```
+
+The probe prints only names on its own allowlist; anything else appears as a
+placeholder. `--legend probe-private.txt` shows you what the placeholders stand
+for. Don't share that file, and read `probe.txt` before you share it.
 
 CI runs formatting, lints and tests on every push.

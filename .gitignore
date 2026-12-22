@@ -4,3 +4,5 @@ __pycache__/
 *.db
 *.db-wal
 *.db-shm
+# Probe reports and legends describe your machine.
+probe*.txt
