@@ -129,9 +129,7 @@ impl Files {
     fn age(&self) -> Option<Duration> {
         let (seconds, nanos) = self.db.modified;
         let modified = Duration::new(u64::try_from(seconds).ok()?, u32::try_from(nanos).ok()?);
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH + modified)
-            .ok()
+        SystemTime::now().duration_since(UNIX_EPOCH + modified).ok()
     }
 }
 
@@ -393,7 +391,10 @@ mod tests {
         })
         .unwrap();
         assert_eq!(logged, written);
-        println!("{written} writes; reads: {} immutable, {} read-only", modes[0], modes[1]);
+        println!(
+            "{written} writes; reads: {} immutable, {} read-only",
+            modes[0], modes[1]
+        );
         assert!(modes[0] > 0 && modes[1] > 0, "{modes:?}");
     }
 }

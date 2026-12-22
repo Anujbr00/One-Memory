@@ -139,9 +139,8 @@ impl Store {
                 let (tool, id): (String, String) = (row.get(0)?, row.get(1)?);
                 hashes.push(tombstone("message", &tool, &id));
             }
-            let mut insert = tx.prepare(
-                "INSERT OR IGNORE INTO tombstones (hash, forgotten_at) VALUES (?1, ?2)",
-            )?;
+            let mut insert = tx
+                .prepare("INSERT OR IGNORE INTO tombstones (hash, forgotten_at) VALUES (?1, ?2)")?;
             for hash in &hashes {
                 insert.execute(params![hash, now])?;
             }

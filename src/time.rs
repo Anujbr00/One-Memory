@@ -129,7 +129,12 @@ mod tests {
             parse("2026-12-22T21:27:06.123456+05:30"),
             Some(1_797_955_026_123)
         );
-        for bad in ["", "2026-12-22", "2026-13-01T00:00:00Z", "not a time, at all"] {
+        for bad in [
+            "",
+            "2026-12-22",
+            "2026-13-01T00:00:00Z",
+            "not a time, at all",
+        ] {
             assert_eq!(parse(bad), None, "{bad}");
         }
     }

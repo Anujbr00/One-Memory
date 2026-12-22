@@ -84,7 +84,10 @@ impl Home {
     }
 
     fn subagent(&self, cwd: &Path, id: &str, agent: &str, records: &[Value]) -> PathBuf {
-        let dir = self.transcript(cwd, id).with_extension("").join("subagents");
+        let dir = self
+            .transcript(cwd, id)
+            .with_extension("")
+            .join("subagents");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(format!("agent-{agent}.jsonl"));
         write_records(&path, records);
@@ -127,10 +130,14 @@ impl Home {
     /// Every value in every table, and every word in the message index.
     fn rows(&self) -> String {
         let conn = Connection::open(self.database()).unwrap();
-        conn.execute_batch("CREATE VIRTUAL TABLE temp.words USING fts5vocab(main, messages_fts, 'row')")
-            .unwrap();
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE temp.words USING fts5vocab(main, messages_fts, 'row')",
+        )
+        .unwrap();
         let mut tables: Vec<String> = conn
-            .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' AND sql NOT LIKE '%VIRTUAL%'")
+            .prepare(
+                "SELECT name FROM sqlite_schema WHERE type = 'table' AND sql NOT LIKE '%VIRTUAL%'",
+            )
             .unwrap()
             .query_map([], |row| row.get(0))
             .unwrap()
@@ -216,7 +223,8 @@ fn assistant(uuid: &str, parent: &str, cwd: &Path, text: &str) -> Value {
 }
 
 fn tool_call(uuid: &str, parent: &str, cwd: &Path, name: &str, input: Value) -> Value {
-    let content = json!([{"type": "tool_use", "id": format!("call-{uuid}"), "name": name, "input": input}]);
+    let content =
+        json!([{"type": "tool_use", "id": format!("call-{uuid}"), "name": name, "input": input}]);
     record("assistant", uuid, Some(parent), cwd, content)
 }
 
@@ -258,21 +266,36 @@ fn syncs_once_and_then_only_what_changed() {
     let before = home.sources();
 
     let first = home.ok(&["sync"]);
-    assert!(first.contains("loaded    3 sessions (4 messages), 0 unchanged"), "{first}");
+    assert!(
+        first.contains("loaded    3 sessions (4 messages), 0 unchanged"),
+        "{first}"
+    );
     let second = home.ok(&["sync"]);
-    assert!(second.contains("loaded    0 sessions (0 messages), 3 unchanged"), "{second}");
+    assert!(
+        second.contains("loaded    0 sessions (0 messages), 3 unchanged"),
+        "{second}"
+    );
     assert_eq!(home.sources(), before, "sources are only read");
 
     let app = home.project("app");
     let path = home.transcript(&app, "aaaa1111");
     append(&path, &user("u2", Some("a1"), &app, "Install it."));
     let third = home.ok(&["sync"]);
-    assert!(third.contains("loaded    1 session (3 messages), 2 unchanged"), "{third}");
+    assert!(
+        third.contains("loaded    1 session (3 messages), 2 unchanged"),
+        "{third}"
+    );
     let counts = home.counts();
-    assert_eq!((counts.sessions, counts.messages, counts.projects), (3, 5, 2));
+    assert_eq!(
+        (counts.sessions, counts.messages, counts.projects),
+        (3, 5, 2)
+    );
 
     let status = home.ok(&["status"]);
-    assert!(status.contains("sessions  3 (1 of them subagents), 5 messages"), "{status}");
+    assert!(
+        status.contains("sessions  3 (1 of them subagents), 5 messages"),
+        "{status}"
+    );
     assert!(!status.contains("synced    never"), "{status}");
 }
 
@@ -282,13 +305,22 @@ fn subagents_link_to_their_parent_and_projects_are_repositories() {
     small_history(&home);
     home.ok(&["sync"]);
     let sessions = home.sessions();
-    let agent = sessions.iter().find(|s| s.external_id == "aaaa1111/f00d").unwrap();
+    let agent = sessions
+        .iter()
+        .find(|s| s.external_id == "aaaa1111/f00d")
+        .unwrap();
     assert_eq!(agent.parent_external_id.as_deref(), Some("aaaa1111"));
     assert_eq!(agent.tool, "claude-code");
     let app = home.project("app");
     assert_eq!(agent.project.as_deref(), app.to_str());
-    let parent = sessions.iter().find(|s| s.external_id == "aaaa1111").unwrap();
-    assert_eq!(parent.title.as_deref(), Some("zebracorn: why does the build fail?"));
+    let parent = sessions
+        .iter()
+        .find(|s| s.external_id == "aaaa1111")
+        .unwrap();
+    assert_eq!(
+        parent.title.as_deref(),
+        Some("zebracorn: why does the build fail?")
+    );
 }
 
 #[test]
@@ -329,7 +361,12 @@ fn planted_secrets_reach_no_file() {
         &app,
         "cccc3333",
         &[
-            user("u1", None, &app, &format!("deploy with {github} and keep kiwimarker")),
+            user(
+                "u1",
+                None,
+                &app,
+                &format!("deploy with {github} and keep kiwimarker"),
+            ),
             assistant("a1", "u1", &app, &format!("Using {anthropic} now.")),
             tool_call(
                 "a2",
@@ -360,7 +397,12 @@ fn planted_secrets_reach_no_file() {
         &app,
         "cccc3333",
         "beef",
-        &[user("s1", None, &app, &format!("check postgres://u:{url_password}@db/x"))],
+        &[user(
+            "s1",
+            None,
+            &app,
+            &format!("check postgres://u:{url_password}@db/x"),
+        )],
     );
 
     home.ok(&["init"]);
@@ -410,7 +452,10 @@ fn only_forget_deletes() {
     write_records(&path, &records[..2]);
     home.ok(&["sync"]);
     assert_eq!(home.query("SELECT count(*) FROM messages"), 4);
-    assert_eq!(home.query("SELECT count(*) FROM messages WHERE undone = 1"), 2);
+    assert_eq!(
+        home.query("SELECT count(*) FROM messages WHERE undone = 1"),
+        2
+    );
 
     fs::remove_file(&path).unwrap();
     home.ok(&["sync"]);
@@ -430,7 +475,10 @@ fn rewound_messages_are_kept_and_marked() {
     ];
     home.session(&app, "abab1212", &records);
     home.ok(&["sync"]);
-    assert_eq!(home.query("SELECT count(*) FROM messages WHERE undone = 1"), 1);
+    assert_eq!(
+        home.query("SELECT count(*) FROM messages WHERE undone = 1"),
+        1
+    );
     assert_eq!(home.query("SELECT count(*) FROM messages"), 4);
 }
 
@@ -470,11 +518,16 @@ fn forget_purges_everything_and_nothing_comes_back() {
     assert!(home.data_contains("narwhal"));
     let again = home.ok(&["sync"]);
     assert!(again.contains("loaded    0 sessions"), "{again}");
-    assert!(again.contains("skipped   0 excluded, 3 forgotten"), "{again}");
+    assert!(
+        again.contains("skipped   0 excluded, 3 forgotten"),
+        "{again}"
+    );
     assert_eq!(home.counts().sessions, 1);
     assert_eq!(home.sources(), before, "the tool's files are untouched");
     assert_eq!(
-        home.query("SELECT count(*) FROM tombstones WHERE length(hash) <> 64 OR hash GLOB '*[^0-9a-f]*'"),
+        home.query(
+            "SELECT count(*) FROM tombstones WHERE length(hash) <> 64 OR hash GLOB '*[^0-9a-f]*'"
+        ),
         0,
         "tombstones are hashes"
     );
@@ -523,7 +576,10 @@ fn forget_picks_sessions_by_id_or_folder() {
     let list = home.ok(&["forget"]);
     assert!(list.contains("claude-code:aaaa1111 "), "{list}");
     assert!(list.contains("claude-code:bbbb2222 "), "{list}");
-    assert!(!list.contains("f00d"), "subagents follow their parent: {list}");
+    assert!(
+        !list.contains("f00d"),
+        "subagents follow their parent: {list}"
+    );
 
     for (query, error) in [
         ("zzzz", "no stored session"),
@@ -532,7 +588,10 @@ fn forget_picks_sessions_by_id_or_folder() {
     ] {
         let out = home.run(&["forget", query, "--yes"]);
         assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains(error), "{query:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(error),
+            "{query:?}"
+        );
     }
     assert_eq!(home.counts().sessions, 4);
 
@@ -588,7 +647,10 @@ fn excluded_projects_are_never_stored() {
 
     home.config("[privacy]\nexclude_projects = [\"~/code/**\"]\n");
     let out = home.ok(&["sync"]);
-    assert!(out.contains("1 session from excluded projects still stored"), "{out}");
+    assert!(
+        out.contains("1 session from excluded projects still stored"),
+        "{out}"
+    );
 }
 
 #[test]
@@ -597,7 +659,11 @@ fn credentials_are_never_opened() {
     small_history(&home);
     let claude = home.path().join(".claude");
     let app = home.project("app");
-    let folder = home.transcript(&app, "aaaa1111").parent().unwrap().to_path_buf();
+    let folder = home
+        .transcript(&app, "aaaa1111")
+        .parent()
+        .unwrap()
+        .to_path_buf();
     for file in [
         claude.join(".credentials.json"),
         claude.join("auth.json"),
@@ -646,7 +712,10 @@ fn init_records_where_the_sources_are() {
     let moved = home.path().join("elsewhere");
     let dir = moved.join("projects/-app");
     fs::create_dir_all(&dir).unwrap();
-    write_records(&dir.join("abcd0001.jsonl"), &[user("u1", None, &app, "moved")]);
+    write_records(
+        &dir.join("abcd0001.jsonl"),
+        &[user("u1", None, &app, "moved")],
+    );
 
     let init = home
         .command(&["init"])
@@ -670,10 +739,19 @@ fn a_large_transcript_is_streamed() {
     writeln!(file, "{}", user("u0", None, &app, "run the build")).unwrap();
     for i in 0..200 {
         let call = format!("c{i}");
-        let parent = if i == 0 { "u0".to_string() } else { format!("r{}", i - 1) };
+        let parent = if i == 0 {
+            "u0".to_string()
+        } else {
+            format!("r{}", i - 1)
+        };
         let input = json!({"command": "make"});
         writeln!(file, "{}", tool_call(&call, &parent, &app, "Bash", input)).unwrap();
-        writeln!(file, "{}", tool_result(&format!("r{i}"), &call, &app, &output)).unwrap();
+        writeln!(
+            file,
+            "{}",
+            tool_result(&format!("r{i}"), &call, &app, &output)
+        )
+        .unwrap();
     }
     file.flush().unwrap();
     drop(file);
@@ -681,7 +759,12 @@ fn a_large_transcript_is_streamed() {
 
     // 160 MB of address space: less than the file, so it can't be held whole.
     let out = Command::new("/bin/sh")
-        .args(["-c", "ulimit -v 163840 && exec \"$0\" \"$@\"", MEMORYD, "sync"])
+        .args([
+            "-c",
+            "ulimit -v 163840 && exec \"$0\" \"$@\"",
+            MEMORYD,
+            "sync",
+        ])
         .env_clear()
         .env("HOME", home.path())
         .output()

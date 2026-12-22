@@ -19,9 +19,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 use serde_json::Value;
 
-use super::{
-    Action, Adapter, Content, FileTouch, Kind, Loaded, Message, Role, SessionRef, Sink,
-};
+use super::{Action, Adapter, Content, FileTouch, Kind, Loaded, Message, Role, SessionRef, Sink};
 use crate::time;
 
 /// Longer lines are skipped and counted.
@@ -111,7 +109,8 @@ impl Adapter for ClaudeCode {
 /// The session id and parent of a transcript file, or `None` if it isn't one.
 fn identify(path: &Path) -> Option<(String, Option<String>)> {
     fn name(path: Option<&Path>) -> Option<&str> {
-        path.and_then(Path::file_name).and_then(|name| name.to_str())
+        path.and_then(Path::file_name)
+            .and_then(|name| name.to_str())
     }
     let stem = path.file_stem()?.to_str()?;
     let dir = path.parent();
@@ -120,8 +119,7 @@ fn identify(path: &Path) -> Option<(String, Option<String>)> {
     // <session>/subagents/workflows/<run>/agent-x.jsonl
     let session = if name(dir) == Some("subagents") {
         name(up)
-    } else if name(up) == Some("workflows")
-        && name(up.and_then(Path::parent)) == Some("subagents")
+    } else if name(up) == Some("workflows") && name(up.and_then(Path::parent)) == Some("subagents")
     {
         name(up.and_then(Path::parent).and_then(Path::parent))
     } else {
@@ -334,7 +332,10 @@ fn rewound(entries: &[Entry]) -> HashSet<u64> {
 
 /// The custom title, else Claude's own, else the first prompt.
 fn title(scans: &[Scan]) -> Option<String> {
-    let custom = scans.iter().rev().find_map(|scan| scan.custom_title.clone());
+    let custom = scans
+        .iter()
+        .rev()
+        .find_map(|scan| scan.custom_title.clone());
     let ai = || scans.iter().rev().find_map(|scan| scan.ai_title.clone());
     let summary = || {
         scans.iter().find_map(|scan| {
@@ -562,9 +563,13 @@ impl Reader<'_> {
                 .filter_map(|name| tag(text, name))
                 .filter(|part| !part.is_empty())
                 .collect();
-            (Role::Tool, Kind::ToolResult, Some("Bash"), output.join("\n"))
-        } else if text.starts_with("<task-notification>") || text.starts_with("<teammate-message")
-        {
+            (
+                Role::Tool,
+                Kind::ToolResult,
+                Some("Bash"),
+                output.join("\n"),
+            )
+        } else if text.starts_with("<task-notification>") || text.starts_with("<teammate-message") {
             (Role::System, Kind::Text, None, text.to_string())
         } else {
             (Role::User, Kind::Text, None, text.to_string())
@@ -662,7 +667,15 @@ impl Reader<'_> {
             input.clone()
         };
         let content = Content::Json(input);
-        self.emit(at, block, Role::Assistant, Kind::ToolCall, Some(name), content, sink)
+        self.emit(
+            at,
+            block,
+            Role::Assistant,
+            Kind::ToolCall,
+            Some(name),
+            content,
+            sink,
+        )
     }
 
     fn attachment(&self, at: &At, record: &Value, sink: &mut dyn Sink) -> Result<()> {
@@ -774,19 +787,47 @@ mod tests {
             json!({"type": "user", "uuid": "m", "isMeta": true, "cwd": "/p",
                    "message": {"content": "Caveat: META"}}),
             user("u1", None, json!(format!("{reminder}\nFix the build"))),
-            assistant("a1", "u1", json!({"type": "thinking", "thinking": "THOUGHT"})),
+            assistant(
+                "a1",
+                "u1",
+                json!({"type": "thinking", "thinking": "THOUGHT"}),
+            ),
             assistant("a2", "a1", json!({"type": "text", "text": "Reading."})),
-            assistant("a3", "a2", json!({"type": "tool_use", "id": "t1", "name": "Read",
-                                         "input": {"file_path": "/p/CLAUDE.md"}})),
-            user("u2", Some("a3"), json!([{"type": "tool_result", "tool_use_id": "t1",
-                                           "content": "INSTRUCTIONS"}])),
-            assistant("a4", "u2", json!({"type": "tool_use", "id": "t2", "name": "Bash",
-                                         "input": {"command": "make"}})),
-            user("u3", Some("a4"), json!([{"type": "tool_result", "tool_use_id": "t2",
+            assistant(
+                "a3",
+                "a2",
+                json!({"type": "tool_use", "id": "t1", "name": "Read",
+                                         "input": {"file_path": "/p/CLAUDE.md"}}),
+            ),
+            user(
+                "u2",
+                Some("a3"),
+                json!([{"type": "tool_result", "tool_use_id": "t1",
+                                           "content": "INSTRUCTIONS"}]),
+            ),
+            assistant(
+                "a4",
+                "u2",
+                json!({"type": "tool_use", "id": "t2", "name": "Bash",
+                                         "input": {"command": "make"}}),
+            ),
+            user(
+                "u3",
+                Some("a4"),
+                json!([{"type": "tool_result", "tool_use_id": "t2",
                 "content": [{"type": "text", "text": format!("ok\n{reminder}")},
-                            {"type": "image", "source": {"data": "AAAA"}}]}])),
-            user("u4", Some("u3"), json!("<command-name>/model</command-name>\n<command-args>opus</command-args>")),
-            user("u5", Some("u4"), json!("<local-command-stdout>SET</local-command-stdout>")),
+                            {"type": "image", "source": {"data": "AAAA"}}]}]),
+            ),
+            user(
+                "u4",
+                Some("u3"),
+                json!("<command-name>/model</command-name>\n<command-args>opus</command-args>"),
+            ),
+            user(
+                "u5",
+                Some("u4"),
+                json!("<local-command-stdout>SET</local-command-stdout>"),
+            ),
             json!({"type": "attachment", "uuid": "x", "parentUuid": "u5", "cwd": "/p",
                    "attachment": {"type": "nested_memory", "content": "MEMORY"}}),
             json!({"type": "assistant", "uuid": "e", "cwd": "/p",
@@ -799,7 +840,11 @@ mod tests {
             [
                 (User, Text, "Fix the build".into()),
                 (Assistant, Text, "Reading.".into()),
-                (Assistant, ToolCall, r#"{"file_path":"/p/CLAUDE.md"}"#.into()),
+                (
+                    Assistant,
+                    ToolCall,
+                    r#"{"file_path":"/p/CLAUDE.md"}"#.into()
+                ),
                 (Assistant, ToolCall, r#"{"command":"make"}"#.into()),
                 (Tool, ToolResult, "ok".into()),
                 (User, Text, "/model opus".into()),
@@ -850,7 +895,9 @@ mod tests {
         let undone: Vec<bool> = sink.messages.iter().map(|m| m.undone).collect();
         assert_eq!(
             undone,
-            [false, false, true, true, false, false, false, false, false, false]
+            [
+                false, false, true, true, false, false, false, false, false, false
+            ]
         );
     }
 
@@ -863,7 +910,10 @@ mod tests {
         let title = |records: &[Value]| load(records).1.title.unwrap();
         assert_eq!(title(std::slice::from_ref(&prompt)), "the first prompt");
         assert_eq!(title(&[prompt.clone(), summary.clone()]), "Summarised");
-        assert_eq!(title(&[prompt.clone(), summary.clone(), ai.clone()]), "By Claude");
+        assert_eq!(
+            title(&[prompt.clone(), summary.clone(), ai.clone()]),
+            "By Claude"
+        );
         assert_eq!(title(&[custom, prompt, summary, ai]), "By me");
     }
 

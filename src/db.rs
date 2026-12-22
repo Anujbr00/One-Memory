@@ -246,9 +246,9 @@ impl Store {
 
     /// Files that could not be read, or only partly, with why.
     pub fn problems(&self) -> Result<Vec<(String, String)>> {
-        let mut statement = self.conn.prepare(
-            "SELECT path, error FROM sources WHERE error IS NOT NULL ORDER BY path",
-        )?;
+        let mut statement = self
+            .conn
+            .prepare("SELECT path, error FROM sources WHERE error IS NOT NULL ORDER BY path")?;
         let rows = statement
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;

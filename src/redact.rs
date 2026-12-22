@@ -99,9 +99,7 @@ const RULES: &[Rule] = &[
         gate: Some("://"),
         group: 1,
         check: literal_value,
-        ..rule(
-            r#"(?-u:\b)[A-Za-z][A-Za-z0-9+.-]*://[^\s:/@"'<>\\]*:([^\s/@"'<>\\]+)@"#,
-        )
+        ..rule(r#"(?-u:\b)[A-Za-z][A-Za-z0-9+.-]*://[^\s:/@"'<>\\]*:([^\s/@"'<>\\]+)@"#)
     },
     // NAME=value, "name": "value" and name: value, where the name says secret.
     Rule {
@@ -372,9 +370,9 @@ impl Redactor {
             if gate.as_ref().is_some_and(|gate| !gate.is_match(&text)) {
                 continue;
             }
-            let replaced = match regex.replace_all(&text, |found: &Captures| {
-                replacement(rule, &text, found)
-            }) {
+            let replaced = match regex
+                .replace_all(&text, |found: &Captures| replacement(rule, &text, found))
+            {
                 Cow::Owned(new) => Some(new),
                 Cow::Borrowed(_) => None,
             };
@@ -515,7 +513,11 @@ mod tests {
             format!("npm_{}", repeat("npm1Token2", 36)),
             format!("pypi-AgE{}", repeat("IcHlwaS5vcmc", 60)),
             format!("hf_{}", repeat("AbCdEfGhIj", 34)),
-            format!("SG.{}.{}", repeat("ngeVfQFYQl", 22), repeat("U0hT9QyNbR", 43)),
+            format!(
+                "SG.{}.{}",
+                repeat("ngeVfQFYQl", 22),
+                repeat("U0hT9QyNbR", 43)
+            ),
             format!("123456789:{}", repeat("AAHdqTcvCH1vGWJxfSe", 35)),
             format!(
                 "eyJ{}.eyJ{}.{}",
@@ -633,7 +635,10 @@ mod tests {
         assert_ne!(custom.version(), redactor().version());
         // Ids keep their names whatever the user's patterns say.
         assert_eq!(custom.id("ACME-123456").as_str(), "ACME-123456");
-        assert!(Redactor::new(&["x*".to_string()]).is_err(), "matches nothing");
+        assert!(
+            Redactor::new(&["x*".to_string()]).is_err(),
+            "matches nothing"
+        );
         assert!(Redactor::new(&["(".to_string()]).is_err());
     }
 

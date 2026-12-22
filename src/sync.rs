@@ -12,9 +12,7 @@ use glob::MatchOptions;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use crate::adapters::{
-    self, Adapter, Content, FileTouch, Kind, Message, Role, SessionRef, Sink,
-};
+use crate::adapters::{self, Adapter, Content, FileTouch, Kind, Message, Role, SessionRef, Sink};
 use crate::config::Config;
 use crate::db::{NewMessage, SessionMeta, SessionWriter, Store};
 use crate::lock::Lock;
@@ -220,7 +218,10 @@ fn find(tool: &Tool, envs: &[Env]) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
 }
 
 enum Outcome {
-    Loaded { messages: usize, skipped: u32 },
+    Loaded {
+        messages: usize,
+        skipped: u32,
+    },
     Unchanged,
     Forgotten,
     Excluded,
@@ -390,8 +391,8 @@ impl Sink for Writer<'_> {
             Some(id) => redactor.id(id),
             None => SafeId::local(message.position),
         };
-        let prompt = (message.role == Role::User && message.kind == Kind::Text)
-            .then(|| content.clone());
+        let prompt =
+            (message.role == Role::User && message.kind == Kind::Text).then(|| content.clone());
         let stored = self.session.message(NewMessage {
             external_id,
             role: message.role,

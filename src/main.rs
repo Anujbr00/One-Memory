@@ -318,7 +318,10 @@ fn forget(out: &mut impl Write, config_file: &Path, args: &Forget) -> Result<()>
     }
     let mut targets = chosen;
     if !copies.is_empty() {
-        writeln!(out, "These hold copies of their messages (forks or resumes):")?;
+        writeln!(
+            out,
+            "These hold copies of their messages (forks or resumes):"
+        )?;
         show(out, &all, &copies)?;
         if args.copies || (!args.yes && confirm(out, "Delete those too?")?) {
             targets.append(&mut copies);
@@ -352,7 +355,11 @@ fn forget(out: &mut impl Write, config_file: &Path, args: &Forget) -> Result<()>
 }
 
 fn list_recent(out: &mut impl Write, all: &[SessionInfo]) -> Result<()> {
-    for session in all.iter().filter(|s| s.parent_external_id.is_none()).take(20) {
+    for session in all
+        .iter()
+        .filter(|s| s.parent_external_id.is_none())
+        .take(20)
+    {
         writeln!(out, "{}", describe(session))?;
     }
     if all.is_empty() {
