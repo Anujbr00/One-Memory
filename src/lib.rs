@@ -3,5 +3,10 @@
 pub mod adapters;
 pub mod config;
 pub mod db;
+pub mod lock;
 pub mod paths;
+pub mod project;
+pub mod redact;
 pub mod registry;
+pub mod sync;
+pub mod time;

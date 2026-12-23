@@ -1,0 +1,215 @@
+//! Deleting sessions for good: their rows, their search index entries and the
+//! bytes they leave behind. Tombstones, which are hashes, keep a later sync
+//! from bringing them back.
+
+use std::collections::HashSet;
+use std::fs;
+
+use anyhow::{Result, ensure};
+use rusqlite::{Connection, TransactionBehavior, params};
+
+use super::{Store, set_state, tombstone};
+use crate::time;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionInfo {
+    /// The row id in this database.
+    pub row: i64,
+    pub tool: String,
+    pub external_id: String,
+    pub parent_external_id: Option<String>,
+    pub cwd: Option<String>,
+    /// The repository root.
+    pub project: Option<String>,
+    pub title: Option<String>,
+    pub started_at: Option<i64>,
+    pub messages: i64,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Forgotten {
+    pub sessions: usize,
+    pub messages: i64,
+}
+
+/// `rows` and every subagent below them.
+pub fn with_subagents(all: &[SessionInfo], rows: &[i64]) -> Vec<i64> {
+    let mut chosen: HashSet<i64> = rows.iter().copied().collect();
+    loop {
+        let parents: HashSet<(&str, &str)> = all
+            .iter()
+            .filter(|s| chosen.contains(&s.row))
+            .map(|s| (s.tool.as_str(), s.external_id.as_str()))
+            .collect();
+        let before = chosen.len();
+        for session in all {
+            if let Some(parent) = &session.parent_external_id
+                && parents.contains(&(session.tool.as_str(), parent.as_str()))
+            {
+                chosen.insert(session.row);
+            }
+        }
+        if chosen.len() == before {
+            break;
+        }
+    }
+    let mut chosen: Vec<i64> = chosen.into_iter().collect();
+    chosen.sort_unstable();
+    chosen
+}
+
+impl Store {
+    /// Every stored session, newest first.
+    pub fn sessions(&self) -> Result<Vec<SessionInfo>> {
+        let mut statement = self.conn.prepare(
+            "SELECT s.id, s.tool, s.external_id, s.parent_external_id, s.cwd,
+                    p.identity_key, s.title, s.started_at, s.message_count
+             FROM sessions s LEFT JOIN projects p ON p.id = s.project_id
+             ORDER BY s.started_at DESC, s.id DESC",
+        )?;
+        let sessions = statement
+            .query_map([], |row| {
+                let project: Option<String> = row.get(5)?;
+                Ok(SessionInfo {
+                    row: row.get(0)?,
+                    tool: row.get(1)?,
+                    external_id: row.get(2)?,
+                    parent_external_id: row.get(3)?,
+                    cwd: row.get(4)?,
+                    project: project.and_then(|key| key.strip_prefix("path:").map(str::to_string)),
+                    title: row.get(6)?,
+                    started_at: row.get(7)?,
+                    messages: row.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(sessions)
+    }
+
+    /// Sessions other than `rows` that hold copies of their messages: forks and
+    /// resumed sessions copy history.
+    pub fn sharing(&self, rows: &[i64]) -> Result<Vec<i64>> {
+        choose(&self.conn, rows)?;
+        let mut statement = self.conn.prepare(
+            "SELECT DISTINCT other.session_id
+             FROM messages AS mine
+             JOIN messages AS other ON other.external_id = mine.external_id
+             WHERE mine.session_id IN (SELECT id FROM temp.chosen)
+               AND mine.external_id NOT LIKE '~%'
+               AND other.session_id NOT IN (SELECT id FROM temp.chosen)
+             ORDER BY other.session_id",
+        )?;
+        let found = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(found)
+    }
+
+    /// Deletes these sessions, leaving hashed tombstones, and purges the bytes.
+    pub fn forget(&mut self, rows: &[i64]) -> Result<Forgotten> {
+        let now = time::now();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        choose(&tx, rows)?;
+
+        let mut hashes = Vec::new();
+        {
+            let mut sessions = tx.prepare(
+                "SELECT tool, external_id FROM sessions WHERE id IN (SELECT id FROM temp.chosen)",
+            )?;
+            let mut found = sessions.query([])?;
+            while let Some(row) = found.next()? {
+                let (tool, id): (String, String) = (row.get(0)?, row.get(1)?);
+                hashes.push(tombstone("session", &tool, &id));
+            }
+            // Messages that stay in a session being kept may be copied again;
+            // only those gone for good are blocked.
+            let mut messages = tx.prepare(
+                "SELECT s.tool, m.external_id
+                 FROM messages m JOIN sessions s ON s.id = m.session_id
+                 WHERE m.session_id IN (SELECT id FROM temp.chosen)
+                   AND m.external_id NOT LIKE '~%'
+                   AND NOT EXISTS (SELECT 1 FROM messages k
+                                   WHERE k.external_id = m.external_id
+                                     AND k.session_id NOT IN (SELECT id FROM temp.chosen))",
+            )?;
+            let mut found = messages.query([])?;
+            while let Some(row) = found.next()? {
+                let (tool, id): (String, String) = (row.get(0)?, row.get(1)?);
+                hashes.push(tombstone("message", &tool, &id));
+            }
+            let mut insert = tx
+                .prepare("INSERT OR IGNORE INTO tombstones (hash, forgotten_at) VALUES (?1, ?2)")?;
+            for hash in &hashes {
+                insert.execute(params![hash, now])?;
+            }
+        }
+        let messages = tx.query_row(
+            "SELECT count(*) FROM messages WHERE session_id IN (SELECT id FROM temp.chosen)",
+            [],
+            |row| row.get(0),
+        )?;
+        tx.execute(
+            "DELETE FROM project_summaries WHERE project_id IN
+                 (SELECT project_id FROM sessions WHERE id IN (SELECT id FROM temp.chosen))",
+            [],
+        )?;
+        let sessions = tx.execute(
+            "DELETE FROM sessions WHERE id IN (SELECT id FROM temp.chosen)",
+            [],
+        )?;
+        // Paths and names that only the forgotten sessions used go too.
+        tx.execute_batch(
+            "DELETE FROM sources WHERE id NOT IN (SELECT source_id FROM session_sources);
+             DELETE FROM projects WHERE id NOT IN
+                 (SELECT project_id FROM sessions WHERE project_id IS NOT NULL
+                  UNION SELECT project_id FROM notes);
+             DELETE FROM entities WHERE id NOT IN (SELECT entity_id FROM entity_mentions);",
+        )?;
+        set_state(&tx, "purge_pending", "1")?;
+        tx.commit()?;
+        self.purge()?;
+        Ok(Forgotten { sessions, messages })
+    }
+
+    /// Whether deleted text may still be in the database files.
+    pub fn purge_pending(&self) -> Result<bool> {
+        Ok(self.state("purge_pending")?.is_some())
+    }
+
+    /// Rewrites the database so that deleted text is gone from its files, and
+    /// checks that the write-ahead log was emptied.
+    pub fn purge(&mut self) -> Result<()> {
+        self.conn.execute_batch(
+            "INSERT INTO messages_fts (messages_fts) VALUES ('optimize');
+             INSERT INTO memory_fts (memory_fts) VALUES ('optimize');
+             VACUUM;",
+        )?;
+        let busy: i64 = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+        let left = fs::metadata(&self.wal).map_or(0, |meta| meta.len());
+        ensure!(
+            busy == 0 && left == 0,
+            "another process is reading the database, so its log may still hold deleted text; \
+             close it and run `memoryd sync` to finish"
+        );
+        self.conn
+            .execute("DELETE FROM state WHERE key = 'purge_pending'", [])?;
+        Ok(())
+    }
+}
+
+/// Puts `rows` in a temporary table, for `IN` clauses.
+fn choose(conn: &Connection, rows: &[i64]) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS chosen (id INTEGER PRIMARY KEY);
+         DELETE FROM temp.chosen;",
+    )?;
+    let mut insert = conn.prepare("INSERT OR IGNORE INTO temp.chosen (id) VALUES (?1)")?;
+    for row in rows {
+        insert.execute([row])?;
+    }
+    Ok(())
+}

@@ -2,6 +2,8 @@
 name = "memoryd"
 version = "0.1.0"
 edition = "2024"
+# std file locks.
+rust-version = "1.89"
 description = "Shared, local memory for AI coding agents"
 publish = false
 
@@ -9,17 +11,24 @@ publish = false
 anyhow = "1"
 clap = { version = "4.5", features = ["derive", "env"] }
 glob = "0.3"
+regex = "1"
 # "bundled" compiles SQLite (with FTS5) into the binary: no system dependency.
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
 toml = "1"
 
 [dev-dependencies]
 tempfile = "3"
+
+# Tests parse large transcripts; unoptimised regex and JSON would take minutes.
+[profile.dev.package."*"]
+opt-level = 2
 
 [profile.release]
 lto = true
 codegen-units = 1
 strip = true
 # panic stays "unwind" (the default) so a panicking adapter can be caught
-# without taking the watcher or server down.
+# without taking the rest of a sync down.

@@ -1,16 +1,21 @@
-use std::fs::OpenOptions;
-use std::io::{self, Write};
+use std::fmt::Display;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, Write};
 use std::os::unix::fs::OpenOptionsExt;
+use std::panic;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use anyhow::{Context, Result, bail, ensure};
+use clap::{Args, Parser, Subcommand};
 
 use memoryd::config::{self, Config};
-use memoryd::db::Store;
+use memoryd::db::{self, SessionInfo, Store};
+use memoryd::lock::{self, Lock};
 use memoryd::paths::{self, process_env};
+use memoryd::redact::Redactor;
 use memoryd::registry::{self, Registry};
+use memoryd::{sync, time};
 
 /// Shared, local memory for AI coding agents.
 #[derive(Parser)]
@@ -33,19 +38,36 @@ enum Command {
     Status,
     /// List the tool registry, with paths expanded for this machine
     Tools,
-    /// Ingest new and changed sessions (stage 2)
-    Scan,
-    /// Run the background watcher (stage 6)
-    Watch,
-    /// Serve the MCP tools over stdio (stage 4)
+    /// Read new and changed sessions into memory
+    Sync,
+    /// Delete sessions from memory for good; with no arguments, list recent ones
+    Forget(Forget),
+    /// Serve the MCP tools over stdio (stage 2B)
     Serve,
-    /// Export memory and push it to git (stage 8)
-    Backup,
-    /// Rebuild the database from a backup repository (stage 8)
-    Restore,
+}
+
+#[derive(Args)]
+struct Forget {
+    /// Sessions to delete, by id or the start of one
+    #[arg(value_name = "SESSION")]
+    sessions: Vec<String>,
+    /// Delete every session run in this directory or below it
+    #[arg(long, value_name = "DIR", conflicts_with = "sessions")]
+    dir: Option<PathBuf>,
+    /// Also delete other sessions holding copies of their messages
+    #[arg(long)]
+    copies: bool,
+    /// Don't ask for confirmation
+    #[arg(long)]
+    yes: bool,
 }
 
 fn main() -> ExitCode {
+    // Panic messages can quote what was being read, so only the place is shown.
+    panic::set_hook(Box::new(|info| match info.location() {
+        Some(at) => eprintln!("memoryd: internal error at {}:{}", at.file(), at.line()),
+        None => eprintln!("memoryd: internal error"),
+    }));
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         // `memoryd tools | head` closing the pipe is not an error.
@@ -73,16 +95,10 @@ fn run(cli: Cli) -> Result<()> {
         Command::Init => init(out, &config_file, &registry_file),
         Command::Status => status(out, &config_file, &registry_file),
         Command::Tools => tools(out, &registry_file),
-        Command::Scan => later("scan", 2),
-        Command::Serve => later("serve", 4),
-        Command::Watch => later("watch", 6),
-        Command::Backup => later("backup", 8),
-        Command::Restore => later("restore", 8),
+        Command::Sync => run_sync(out, &config_file, &registry_file),
+        Command::Forget(args) => forget(out, &config_file, &args),
+        Command::Serve => bail!("`serve` is not built yet; it arrives in stage 2B"),
     }
-}
-
-fn later(command: &str, stage: u8) -> Result<()> {
-    bail!("`{command}` is not built yet; it arrives in stage {stage}")
 }
 
 fn init(out: &mut impl Write, config_file: &Path, registry_file: &Path) -> Result<()> {
@@ -105,10 +121,18 @@ fn init(out: &mut impl Write, config_file: &Path, registry_file: &Path) -> Resul
     let registry = Registry::load(registry_file)?;
     let database = config.database_path(&process_env)?;
     let store = Store::open(&database)?;
+    let redactor = Redactor::new(&config.privacy.redact_patterns)?;
+    sync::record_sources(&store, &registry, &redactor, &process_env)?;
     let version = store.schema_version()?;
     writeln!(out, "database {} (schema v{version})", database.display())?;
     writeln!(out, "registry {} tools", registry.tools.len())?;
-    writeln!(out, "Finding and ingesting sessions arrives in stage 2.")?;
+    writeln!(out)?;
+    writeln!(
+        out,
+        "Run `memoryd sync` to read your sessions. memoryd keeps its copy of a session\n\
+         even after the tool deletes it (Claude Code does so after 30 days);\n\
+         `memoryd forget` removes it."
+    )?;
     Ok(())
 }
 
@@ -140,10 +164,7 @@ fn status(out: &mut impl Write, config_file: &Path, registry_file: &Path) -> Res
         " (not created; run `memoryd init`)"
     };
     writeln!(out, "config    {}{missing}", config_file.display())?;
-    writeln!(
-        out,
-        "tools     {enabled} enabled (detection arrives in stage 2)"
-    )?;
+    writeln!(out, "tools     {enabled} enabled")?;
     if !database.exists() {
         writeln!(
             out,
@@ -158,14 +179,28 @@ fn status(out: &mut impl Write, config_file: &Path, registry_file: &Path) -> Res
     writeln!(out, "database  {} (schema v{version})", database.display())?;
     writeln!(
         out,
-        "sessions  {} from {} sources, {} messages, {} summarized",
-        n.sessions, n.sources, n.messages, n.summaries
+        "sessions  {} ({} of them subagents), {} messages",
+        n.sessions, n.subagents, n.messages
     )?;
-    writeln!(out, "projects  {} ({} notes)", n.projects, n.notes)?;
-    let scanned = store.state("last_scan_at")?;
-    writeln!(out, "scanned   {}", scanned.as_deref().unwrap_or("never"))?;
-    let backup = store.state("last_backup_at")?;
-    writeln!(out, "backup    {}", backup.as_deref().unwrap_or("never"))?;
+    writeln!(out, "projects  {}", n.projects)?;
+    let synced = store
+        .state("last_sync_at")?
+        .and_then(|millis| millis.parse::<i64>().ok())
+        .map(time::date_time);
+    writeln!(out, "synced    {}", synced.as_deref().unwrap_or("never"))?;
+    if store.purge_pending()? {
+        writeln!(
+            out,
+            "purge     pending; run `memoryd sync` to remove deleted text from disk"
+        )?;
+    }
+    let problems = store.problems()?;
+    if !problems.is_empty() {
+        writeln!(out, "problems  {}", problems.len())?;
+        for (path, error) in problems {
+            writeln!(out, "    {path}: {error}")?;
+        }
+    }
     Ok(())
 }
 
@@ -185,4 +220,247 @@ fn tools(out: &mut impl Write, registry_file: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Takes the writer's lock and opens the database.
+fn open_to_write(database: &Path) -> Result<(Lock, Store)> {
+    let data_dir = database.parent().context("the database has no folder")?;
+    let lock = lock::acquire(data_dir)?;
+    Ok((lock, Store::open(database)?))
+}
+
+fn run_sync(out: &mut impl Write, config_file: &Path, registry_file: &Path) -> Result<()> {
+    let config = Config::load(config_file)?;
+    let registry = Registry::load(registry_file)?;
+    let (lock, mut store) = open_to_write(&config.database_path(&process_env)?)?;
+    let report = sync::run(&lock, &mut store, &config, &registry, &process_env)?;
+
+    writeln!(
+        out,
+        "loaded    {} ({}), {} unchanged",
+        plural(report.loaded, "session"),
+        plural(report.messages, "message"),
+        report.unchanged
+    )?;
+    if report.excluded + report.forgotten > 0 {
+        writeln!(
+            out,
+            "skipped   {} excluded, {} forgotten",
+            report.excluded, report.forgotten
+        )?;
+    }
+    if report.failed > 0 || report.skipped_records > 0 {
+        writeln!(
+            out,
+            "problems  {} failed, {} unreadable records; see `memoryd status`",
+            report.failed, report.skipped_records
+        )?;
+    }
+    if report.redacted > 0 {
+        writeln!(out, "redacted  {} again, under new rules", report.redacted)?;
+    }
+    if !report.unread.is_empty() {
+        writeln!(out, "not yet   {}", report.unread.join(", "))?;
+    }
+    if report.stored_excluded > 0 {
+        writeln!(
+            out,
+            "note      {} from excluded projects still stored; `memoryd forget --dir <DIR>` \
+             removes them",
+            plural(report.stored_excluded, "session")
+        )?;
+    }
+    if let Some(error) = report.purge_error {
+        bail!(error);
+    }
+    Ok(())
+}
+
+fn forget(out: &mut impl Write, config_file: &Path, args: &Forget) -> Result<()> {
+    let config = Config::load(config_file)?;
+    let database = config.database_path(&process_env)?;
+    ensure!(database.exists(), "nothing is stored yet");
+    if args.dir.is_none() && args.sessions.is_empty() {
+        // Only looking, so no need to wait for a sync to finish.
+        return list_recent(out, &Store::open(&database)?.sessions()?);
+    }
+    let (_lock, mut store) = open_to_write(&database)?;
+    let all = store.sessions()?;
+
+    let chosen = match &args.dir {
+        Some(dir) => {
+            let found = in_dir(&all, dir)?;
+            ensure!(
+                !found.is_empty(),
+                "no stored session was run in {}",
+                dir.display()
+            );
+            found
+        }
+        None => pick(&all, &args.sessions)?,
+    };
+    let chosen = db::with_subagents(&all, &chosen);
+    writeln!(out, "Sessions to delete:")?;
+    show(out, &all, &chosen)?;
+
+    // Forks and resumed sessions copy messages; follow the copies.
+    let mut copies: Vec<i64> = Vec::new();
+    loop {
+        let holding = [chosen.as_slice(), &copies].concat();
+        let more: Vec<i64> = db::with_subagents(&all, &store.sharing(&holding)?)
+            .into_iter()
+            .filter(|row| !holding.contains(row))
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        copies.extend(more);
+    }
+    let mut targets = chosen;
+    if !copies.is_empty() {
+        writeln!(
+            out,
+            "These hold copies of their messages (forks or resumes):"
+        )?;
+        show(out, &all, &copies)?;
+        if args.copies || (!args.yes && confirm(out, "Delete those too?")?) {
+            targets.append(&mut copies);
+        }
+    }
+
+    let question = format!(
+        "Delete {}? This can't be undone.",
+        plural(targets.len(), "session")
+    );
+    if !args.yes && !confirm(out, &question)? {
+        writeln!(out, "Nothing was deleted.")?;
+        return Ok(());
+    }
+    let done = store.forget(&targets)?;
+    writeln!(
+        out,
+        "Deleted {} ({}). A later sync won't bring them back, and the tools' own files\n\
+         are not touched.",
+        plural(done.sessions, "session"),
+        plural(done.messages, "message")
+    )?;
+    if !copies.is_empty() {
+        writeln!(
+            out,
+            "Copies of some messages remain in {}; `--copies` would delete them.",
+            plural(copies.len(), "other session")
+        )?;
+    }
+    Ok(())
+}
+
+fn list_recent(out: &mut impl Write, all: &[SessionInfo]) -> Result<()> {
+    for session in all
+        .iter()
+        .filter(|s| s.parent_external_id.is_none())
+        .take(20)
+    {
+        writeln!(out, "{}", describe(session))?;
+    }
+    if all.is_empty() {
+        writeln!(out, "Nothing is stored yet.")?;
+    } else {
+        writeln!(out, "\nDelete with `memoryd forget <ID>` or `--dir <DIR>`.")?;
+    }
+    Ok(())
+}
+
+/// Sessions run in `dir` or below it.
+fn in_dir(all: &[SessionInfo], dir: &Path) -> Result<Vec<i64>> {
+    let dir = std::path::absolute(dir)?;
+    let real = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+    Ok(all
+        .iter()
+        .filter(|session| {
+            [&session.cwd, &session.project]
+                .into_iter()
+                .flatten()
+                .map(Path::new)
+                .any(|path| path.starts_with(&dir) || path.starts_with(&real))
+        })
+        .map(|session| session.row)
+        .collect())
+}
+
+/// The sessions named by `queries`: ids or their starts, optionally `tool:id`.
+fn pick(all: &[SessionInfo], queries: &[String]) -> Result<Vec<i64>> {
+    queries
+        .iter()
+        .map(|query| {
+            let (tool, id) = match query.split_once(':') {
+                Some((tool, id)) if all.iter().any(|s| s.tool == tool) => (Some(tool), id),
+                _ => (None, query.as_str()),
+            };
+            // An unset variable in a script must not match everything.
+            ensure!(!id.is_empty(), "a session id can't be empty");
+            let matches: Vec<&SessionInfo> = all
+                .iter()
+                .filter(|s| tool.is_none_or(|t| s.tool == t) && s.external_id.starts_with(id))
+                .collect();
+            let exact: Vec<&SessionInfo> = matches
+                .iter()
+                .copied()
+                .filter(|s| s.external_id == id)
+                .collect();
+            // A session's subagents share the start of its id.
+            let roots: Vec<&SessionInfo> = matches
+                .iter()
+                .copied()
+                .filter(|s| !s.external_id.contains('/'))
+                .collect();
+            match (exact.as_slice(), roots.as_slice(), matches.as_slice()) {
+                ([one], _, _) | ([], [one], _) | ([], [], [one]) => Ok(one.row),
+                (_, _, []) => bail!("no stored session starts with {query:?}"),
+                _ => bail!(
+                    "{query:?} matches {} sessions; type more of the id",
+                    matches.len()
+                ),
+            }
+        })
+        .collect()
+}
+
+fn show(out: &mut impl Write, all: &[SessionInfo], rows: &[i64]) -> Result<()> {
+    for session in all.iter().filter(|s| rows.contains(&s.row)) {
+        writeln!(out, "  {}", describe(session))?;
+    }
+    Ok(())
+}
+
+fn describe(session: &SessionInfo) -> String {
+    format!(
+        "{}:{}  {}  {}  {} ({})",
+        session.tool,
+        session.external_id,
+        session.started_at.map_or_else(|| "?".into(), time::date),
+        session
+            .project
+            .as_deref()
+            .or(session.cwd.as_deref())
+            .unwrap_or("-"),
+        session.title.as_deref().unwrap_or("(untitled)"),
+        plural(session.messages, "message")
+    )
+}
+
+fn plural<N: Display + PartialEq + From<u8>>(n: N, noun: &str) -> String {
+    let s = if n == N::from(1) { "" } else { "s" };
+    format!("{n} {noun}{s}")
+}
+
+/// Asks on stdin; anything but yes means no.
+fn confirm(out: &mut impl Write, question: &str) -> Result<bool> {
+    write!(out, "{question} [y/N] ")?;
+    out.flush()?;
+    let mut answer = String::new();
+    io::stdin().lock().read_line(&mut answer)?;
+    if !answer.ends_with('\n') {
+        writeln!(out)?;
+    }
+    Ok(matches!(answer.trim(), "y" | "Y" | "yes"))
 }

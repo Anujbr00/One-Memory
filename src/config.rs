@@ -17,8 +17,9 @@ pub const TEMPLATE: &str = include_str!("../config/config.template.toml");
 pub struct Config {
     pub storage: Storage,
     pub privacy: Privacy,
-    pub llm: Llm,
-    pub backup: Backup,
+    /// Removed settings, still accepted so that older files load.
+    llm: Option<toml::Table>,
+    backup: Option<toml::Table>,
 }
 
 #[derive(Debug, Default, PartialEq, Deserialize)]
@@ -31,30 +32,8 @@ pub struct Storage {
 #[serde(default, deny_unknown_fields)]
 pub struct Privacy {
     pub exclude_projects: Vec<String>,
-}
-
-#[derive(Debug, Default, PartialEq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Llm {
-    pub base_url: Option<String>,
-    pub model: Option<String>,
-    pub api_key_env: Option<String>,
-}
-
-#[derive(Debug, Default, PartialEq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Backup {
-    pub repo: Option<String>,
-    pub schedule: Schedule,
-}
-
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Schedule {
-    #[default]
-    Manual,
-    Daily,
-    Weekly,
+    /// Regular expressions to redact, besides the built-in rules.
+    pub redact_patterns: Vec<String>,
 }
 
 impl Config {
@@ -112,17 +91,11 @@ mod tests {
             data_dir = "~/mem"
             [privacy]
             exclude_projects = ["~/clients/**"]
-            [llm]
-            base_url = "http://localhost:11434/v1"
-            model = "m"
-            api_key_env = "KEY"
-            [backup]
-            repo = "git@github.com:me/mem.git"
-            schedule = "daily"
+            redact_patterns = ['ACME-[0-9]+']
             "#,
         )
         .unwrap();
-        assert_eq!(config.backup.schedule, Schedule::Daily);
+        assert_eq!(config.privacy.redact_patterns, ["ACME-[0-9]+"]);
         assert_eq!(
             config.database_path(&env).unwrap(),
             Path::new("/h/mem/memory.db")
@@ -130,10 +103,18 @@ mod tests {
     }
 
     #[test]
+    fn files_written_by_earlier_versions_load() {
+        let config: Config = toml::from_str(
+            "[storage]\n[privacy]\n[llm]\n# base_url = \"\"\n[backup]\nrepo = \"x\"\n",
+        )
+        .unwrap();
+        assert_eq!(config.storage, Storage::default());
+    }
+
+    #[test]
     fn rejects_typos_and_bad_values() {
         assert!(toml::from_str::<Config>("[storag]\n").is_err());
-        assert!(toml::from_str::<Config>("[llm]\napi_key = \"x\"\n").is_err());
-        assert!(toml::from_str::<Config>("[backup]\nschedule = \"hourly\"\n").is_err());
+        assert!(toml::from_str::<Config>("[privacy]\nredact = []\n").is_err());
         let relative: Config = toml::from_str("[storage]\ndata_dir = \"mem\"\n").unwrap();
         assert!(relative.database_path(&env).is_err());
     }

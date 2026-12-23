@@ -7,17 +7,6 @@
 [privacy]
 # Sessions from project directories matching these globs are never ingested.
 # exclude_projects = ["~/clients/acme/**"]
-
-[llm]
-# Any OpenAI-compatible endpoint. Summaries stay off until base_url and model
-# are set (stage 3).
-# base_url = "http://localhost:11434/v1"
-# model = "your-model-name"
-# Name of the environment variable that holds the API key. The key itself is
-# never written to this file.
-# api_key_env = "MEMORYD_API_KEY"
-
-[backup]
-# A private repository just for memory exports, not memoryd's code (stage 8).
-# repo = "git@github.com:you/memory-backup.git"
-# schedule = "manual"   # "manual", "daily" or "weekly"
+# Regular expressions for secrets of your own. Common API keys, tokens, private
+# keys and passwords are removed without any.
+# redact_patterns = ['ACME-[0-9]{6}']
