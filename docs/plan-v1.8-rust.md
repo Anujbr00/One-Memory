@@ -268,6 +268,8 @@ Approve or change each item. Items marked **recommended** are my proposed choice
 | C10 | `memoryd` FTS uses `porter unicode61 remove_diacritics 2`; v1.7 requires `unicode61 remove_diacritics 0 tokenchars '_'`. | **Recommended:** migrate and rebuild FTS with the v1.7 tokenizer. Expect no stemming and exact identifier matches. |
 | C11 | Earlier v1.8 forbids `immutable=1` on live data; docs/plan.md uses `immutable=1` for cleanly closed source SQLite databases with a before/after check. | **Recommended:** allow `immutable=1` only for source databases with the check and fallback to `mode=ro`; never for the live store. Keep the `-shm` exception. |
 | C12 | `memoryd` has one exclusive writer lock; `status` and listing open the database read-write and can migrate/create files. v1.8 requires shared reader locks and read-only status. | **Recommended:** add shared/exclusive application locks and a read-only connection path. Make `status`, search, MCP and listing create no files and run no migrations. |
+
+**C12 amended (24 December 2026):** read commands may create SQLite's own `-wal`/`-shm` files beside the store, with owner-only permissions (they take the database file's mode). No other writes: no content writes (`query_only`), no migrations, no lock-file creation. The earlier temp-snapshot read workaround was removed. C11 is unchanged (`immutable=1` only for clean source SQLite, with before/after checks).
 | C13 | `memoryd forget` prompts while holding the lock, has no generation-bound preview and trusts the original selection. v1.8 requires preview outside lock, recheck and versioned approval. | **Recommended:** adopt the preview/recheck protocol in section 4. |
 | C14 | `memoryd` uses `[redacted]` placeholders and accepts arbitrary user regexes; v1.7 asks for typed placeholders and reviewed bounded rules. | **Recommended:** keep `[redacted]` and user-supplied patterns for continuity, but validate and bound them (count, length, nonempty match). Add redaction category counts. Typed placeholders can come later without a storage-format change. |
 | C15 | `memoryd` has only a 32 MB line cap and no full resource budget; v1.7 requires separate limits and quarantine on excess. | **Recommended:** adopt the v1.7 limits in section 2 and implement them before private import. |
@@ -357,7 +359,8 @@ In small commits, each with tests, synthetic data only:
    key and `search_parts`; quarantine table; `synchronous=FULL`.
 2. Rebuilt `messages_fts` per amended C10, with identifier-parts tests.
 3. Shared/exclusive locks; read-only store open; read-only `status` and
-   forget-listing that create no database files and run no migration.
+   forget-listing that create no files but SQLite's own `-wal`/`-shm`
+   (owner-only) and run no migration (C12 as amended).
 4. Tool-output bodies off by default (C7) as part of the policy epoch; flipping
    the setting withholds mismatched sessions until an approved reload.
 5. Withholding of incomplete/failed refreshes (C17 + condition), quarantine

@@ -79,7 +79,26 @@ fn status_is_read_only() {
     let before = snapshot(&data);
     let status = stdout(&memoryd(h, &["status"]));
     assert!(status.contains("schema v3"), "{status}");
-    assert_eq!(snapshot(&data), before, "status changed a file");
+    // The database file is untouched, and the only files status may leave
+    // are SQLite's own -wal/-shm, owner-only (C12 as amended).
+    let after = snapshot(&data);
+    for (path, (bytes, mtime)) in &after {
+        let name = path.file_name().unwrap().to_string_lossy();
+        let sidecar = name.ends_with("-wal") || name.ends_with("-shm");
+        match before.get(path) {
+            None => {
+                assert!(sidecar, "status created {}", path.display());
+                let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{} is not owner-only", path.display());
+            }
+            Some((before_bytes, before_mtime)) => {
+                if !sidecar {
+                    assert_eq!(before_bytes, bytes, "status changed {}", path.display());
+                    assert_eq!(before_mtime, mtime, "status changed {}", path.display());
+                }
+            }
+        }
+    }
     assert!(
         !data.join("sync.lock").exists(),
         "status created the lock file"
