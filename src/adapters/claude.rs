@@ -10,10 +10,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
-use std::fs::{self, File, OpenOptions};
+use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Read};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -22,6 +22,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::{Action, Adapter, Content, FileTouch, Kind, Loaded, Message, Role, SessionRef, Sink};
+use crate::binding::{BoundDir, Stamp, stamp_of};
 use crate::budget::{MAX_TEMP_BYTES_PER_SESSION, TempBytes};
 use crate::time;
 
@@ -36,15 +37,6 @@ const MAX_JSON_NODES: usize = 100_000;
 const MAX_BLOCKS_PER_RECORD: usize = 256;
 /// Per session, counting every emitted message.
 const MAX_MESSAGES_PER_SESSION: usize = 1_000_000;
-
-/// `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`: never follow a link to the source,
-/// never block on a FIFO, never leak the descriptor to a child.
-#[cfg(target_os = "linux")]
-const OPEN_FLAGS: i32 = 0o400000 | 0o4000 | 0o2000000;
-#[cfg(target_os = "macos")]
-const OPEN_FLAGS: i32 = 0x0100 | 0x0004 | 0x0100_0000;
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-const OPEN_FLAGS: i32 = 0;
 
 /// Files that hold instructions for agents; their contents are not stored.
 const INSTRUCTION_FILES: &[&str] = &[
@@ -67,22 +59,29 @@ impl Adapter for ClaudeCode {
 
     fn list(&self, files: &[PathBuf]) -> Result<Vec<SessionRef>> {
         let mut sessions: BTreeMap<String, SessionRef> = BTreeMap::new();
+        // Each parent directory bound once; a directory that will not bind
+        // (symlinked component, the root, the home directory) loses its
+        // files, as a symlinked file always did.
+        let mut dirs: HashMap<PathBuf, Option<BoundDir>> = HashMap::new();
         for path in files {
-            // A file that vanishes while we look is simply gone. Links and
-            // multiply-linked files are not sources (C16).
-            let Ok(meta) = fs::symlink_metadata(path) else {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
                 continue;
             };
-            if !meta.is_file() || meta.nlink() != 1 {
+            let bound = dirs
+                .entry(parent.to_path_buf())
+                .or_insert_with(|| BoundDir::bind(parent).ok());
+            let Some(bound) = bound.as_ref() else {
                 continue;
-            }
-            let stamp = stamp_of(&meta);
-            let Some((id, parent)) = identify(path) else {
+            };
+            let Ok(stamp) = bound.entry_stamp(name) else {
+                continue;
+            };
+            let Some((id, parent_id)) = identify(path) else {
                 continue;
             };
             let session = sessions.entry(id.clone()).or_insert_with(|| SessionRef {
                 external_id: id,
-                parent_external_id: parent,
+                parent_external_id: parent_id,
                 files: Vec::new(),
                 fingerprint: String::new(),
             });
@@ -187,7 +186,7 @@ fn identify(path: &Path) -> Option<(String, Option<String>)> {
 }
 
 fn first_session_id(path: &Path) -> Option<String> {
-    let (file, _stamp) = open_stable(path).ok()?;
+    let (_dir, _name, file, _stamp) = open_stable(path).ok()?;
     BufReader::new(file.take(1024 * 1024))
         .lines()
         .take(20)
@@ -211,78 +210,58 @@ impl Skips {
     }
 }
 
-/// Identity and timestamps of a source file, from one stat.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Stamp {
-    dev: u64,
-    ino: u64,
-    size: u64,
-    mtime: i64,
-    mtime_nsec: i64,
-    ctime: i64,
-    ctime_nsec: i64,
-    nlink: u64,
-}
-
-fn stamp_of(meta: &fs::Metadata) -> Stamp {
-    Stamp {
-        dev: meta.dev(),
-        ino: meta.ino(),
-        size: meta.size(),
-        mtime: meta.mtime(),
-        mtime_nsec: meta.mtime_nsec(),
-        ctime: meta.ctime(),
-        ctime_nsec: meta.ctime_nsec(),
-        nlink: meta.nlink(),
-    }
-}
-
 /// The context attached to a source-read error.
 fn reading(path: &Path) -> String {
     format!("reading {}", path.display())
 }
 
-/// Opens a source file without following links, and stamps the descriptor.
-/// Only regular, single-link files within the size limit are accepted.
-fn open_stable(path: &Path) -> Result<(File, Stamp)> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(OPEN_FLAGS)
-        .open(path)
-        .with_context(|| reading(path))?;
-    let meta = file.metadata().with_context(|| reading(path))?;
-    let stamp = stamp_of(&meta);
-    ensure!(
-        meta.is_file() && stamp.nlink == 1,
-        "source file changed type: not a regular single-link file"
-    );
+/// Binds the file's directory and opens the file relative to it, without
+/// following links. Only regular, single-link files within the size limit
+/// are accepted.
+fn open_stable(path: &Path) -> Result<(BoundDir, std::ffi::OsString, File, Stamp)> {
+    let parent = path
+        .parent()
+        .with_context(|| format!("{} has no directory", path.display()))?;
+    let name = path
+        .file_name()
+        .with_context(|| format!("{} has no file name", path.display()))?;
+    let dir = BoundDir::bind(parent).with_context(|| reading(path))?;
+    let (file, stamp) = dir.open_child(name).with_context(|| reading(path))?;
     ensure!(
         stamp.size <= MAX_FILE_BYTES,
         "source file limit: {} bytes is too large",
         stamp.size
     );
-    Ok((file, stamp))
+    Ok((dir, name.to_os_string(), file, stamp))
 }
 
-/// After EOF: the descriptor, the bytes read and the directory entry must
-/// still be the same file with the same stamps and size (C16).
-fn check_stable(path: &Path, file: &File, before: &Stamp, bytes: u64) -> Result<()> {
-    let after = stamp_of(&file.metadata().with_context(|| reading(path))?);
+/// After EOF: the descriptor, the bytes read, the bound directory and its
+/// entry must still be the same file with the same stamps and size (C16).
+fn check_stable(
+    dir: &BoundDir,
+    name: &std::ffi::OsStr,
+    file: &File,
+    before: &Stamp,
+    bytes: u64,
+) -> Result<()> {
+    let after = stamp_of(&file.metadata().with_context(|| {
+        format!(
+            "reading {}/{}",
+            dir.path().display(),
+            name.to_string_lossy()
+        )
+    })?);
     ensure!(
         after == *before && after.size == bytes,
         "source file changed while reading"
     );
-    let entry = fs::symlink_metadata(path).with_context(|| reading(path))?;
-    ensure!(
-        !entry.file_type().is_symlink(),
-        "source file changed while reading"
-    );
-    let entry = stamp_of(&entry);
-    ensure!(
-        entry.dev == before.dev && entry.ino == before.ino && entry.nlink == 1,
-        "source file changed while reading"
-    );
-    Ok(())
+    dir.check_entry(name, before).with_context(|| {
+        format!(
+            "reading {}/{}",
+            dir.path().display(),
+            name.to_string_lossy()
+        )
+    })
 }
 
 /// Drains the rest of an oversized line in bounded chunks, hashing the
@@ -358,7 +337,7 @@ fn for_each_record(
     deadline: Instant,
     mut each: impl FnMut(u64, Value) -> Result<()>,
 ) -> Result<ReadStats> {
-    let (file, before) = open_stable(path)?;
+    let (dir, name, file, before) = open_stable(path)?;
     let mut reader = BufReader::new(file);
     let mut hasher = Sha256::new();
     let mut buffer = Vec::new();
@@ -414,7 +393,7 @@ fn for_each_record(
             Err(_) => skips.add(number),
         }
     }
-    check_stable(path, reader.get_ref(), &before, bytes)?;
+    check_stable(&dir, &name, reader.get_ref(), &before, bytes)?;
     Ok(ReadStats {
         skips,
         bytes,

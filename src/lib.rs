@@ -1,6 +1,7 @@
 //! memoryd: shared, local memory for AI coding agents.
 
 pub mod adapters;
+pub mod binding;
 pub mod budget;
 pub mod config;
 pub mod db;
