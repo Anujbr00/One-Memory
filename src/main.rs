@@ -5,12 +5,13 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::panic;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 
 use memoryd::config::{self, Config};
-use memoryd::db::{self, SessionInfo, Store};
+use memoryd::db::{self, SessionInfo, Store, policy_epoch};
 use memoryd::lock::{self, Lock};
 use memoryd::paths::{self, process_env};
 use memoryd::redact::Redactor;
@@ -173,7 +174,22 @@ fn status(out: &mut impl Write, config_file: &Path, registry_file: &Path) -> Res
         )?;
         return Ok(());
     }
-    let store = Store::open(&database)?;
+    // Read-only from here: shared lock if one exists, no migration, no writes.
+    let _lock = match database.parent() {
+        Some(dir) => lock::acquire_shared_if_present(dir, Duration::from_secs(5))?,
+        None => None,
+    };
+    let store = match Store::open_readonly(&database) {
+        Ok(store) => store,
+        Err(e) => {
+            writeln!(
+                out,
+                "database  {} (recovery-required; run `memoryd sync`)",
+                database.display()
+            )?;
+            return Err(e).context("opening the database read-only");
+        }
+    };
     let version = store.schema_version()?;
     let n = store.counts()?;
     writeln!(out, "database  {} (schema v{version})", database.display())?;
@@ -193,6 +209,29 @@ fn status(out: &mut impl Write, config_file: &Path, registry_file: &Path) -> Res
             out,
             "purge     pending; run `memoryd sync` to remove deleted text from disk"
         )?;
+    }
+    if version >= 3 {
+        let redactor = Redactor::new(&config.privacy.redact_patterns)?;
+        let epoch = policy_epoch(redactor.version(), config.privacy.store_tool_output);
+        let withheld = store.withheld(&epoch)?;
+        if !withheld.is_empty() {
+            writeln!(
+                out,
+                "withheld  {} (not visible; run `memoryd sync`):",
+                plural(withheld.len(), "session")
+            )?;
+            for session in &withheld {
+                let locator = session
+                    .locator
+                    .as_deref()
+                    .map_or_else(String::new, |locator| format!(" ({locator})"));
+                writeln!(
+                    out,
+                    "    {}:{} [{}] {}{locator}",
+                    session.tool, session.external_id, session.category, session.reason
+                )?;
+            }
+        }
     }
     let problems = store.problems()?;
     if !problems.is_empty() {
@@ -281,8 +320,13 @@ fn forget(out: &mut impl Write, config_file: &Path, args: &Forget) -> Result<()>
     let database = config.database_path(&process_env)?;
     ensure!(database.exists(), "nothing is stored yet");
     if args.dir.is_none() && args.sessions.is_empty() {
-        // Only looking, so no need to wait for a sync to finish.
-        return list_recent(out, &Store::open(&database)?.sessions()?);
+        // Only looking: shared lock if present, read-only store, no migration.
+        let _lock = lock::acquire_shared_if_present(
+            database.parent().context("the database has no folder")?,
+            Duration::from_secs(5),
+        )?;
+        let store = Store::open_readonly(&database)?;
+        return list_recent(out, &store.sessions()?);
     }
     let (_lock, mut store) = open_to_write(&database)?;
     let all = store.sessions()?;

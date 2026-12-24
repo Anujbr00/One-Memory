@@ -55,6 +55,35 @@ fn init_creates_private_files_and_is_repeatable() {
 }
 
 #[test]
+fn status_is_read_only() {
+    use std::collections::BTreeMap;
+
+    let home = tempfile::tempdir().unwrap();
+    let h = home.path();
+    stdout(&memoryd(h, &["init"]));
+    let data = h.join(".local/share/memoryd");
+    let snapshot = |dir: &Path| {
+        let mut found = BTreeMap::new();
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            found.insert(
+                path.clone(),
+                (
+                    std::fs::read(&path).unwrap(),
+                    std::fs::metadata(&path).unwrap().modified().unwrap(),
+                ),
+            );
+        }
+        found
+    };
+    let before = snapshot(&data);
+    let status = stdout(&memoryd(h, &["status"]));
+    assert!(status.contains("schema v3"), "{status}");
+    assert_eq!(snapshot(&data), before, "status changed a file");
+    assert!(!data.join("sync.lock").exists(), "status created the lock file");
+}
+
+#[test]
 fn tools_lists_expanded_paths_and_user_changes() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();

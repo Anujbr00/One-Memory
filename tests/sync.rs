@@ -470,6 +470,45 @@ fn tool_output_bodies_are_not_stored_by_default() {
 }
 
 #[test]
+fn turning_tool_output_off_withholds_then_hides_on_reload() {
+    let home = Home::new();
+    let app = home.project("app");
+    home.session(
+        &app,
+        "77770002",
+        &[
+            user("u1", None, &app, "run it"),
+            tool_call("a1", "u1", &app, "Bash", json!({"command": "make"})),
+            tool_result("r1", "a1", &app, "oarlockresultmarker output"),
+        ],
+    );
+    home.config("[privacy]\nstore_tool_output = true\n");
+    let out = home.ok(&["sync"]);
+    assert!(out.contains("loaded    1 session (3 messages)"), "{out}");
+
+    // Off again: the stored session is under another policy epoch, so status
+    // reports it withheld immediately, before any reload.
+    home.config("[privacy]\n");
+    let status = home.ok(&["status"]);
+    assert!(status.contains("withheld  1 session"), "{status}");
+    assert!(status.contains("77770002"), "{status}");
+    assert!(status.contains("[policy]"), "{status}");
+
+    // The approved reload drops the body from the write stream; the kept row
+    // is marked undone (only `forget` deletes rows).
+    let out = home.ok(&["sync"]);
+    assert!(out.contains("loaded    1 session (2 messages)"), "{out}");
+    assert_eq!(
+        home.query(
+            "SELECT count(*) FROM messages WHERE kind = 'tool_result' AND undone = 1"
+        ),
+        1
+    );
+    let status = home.ok(&["status"]);
+    assert!(!status.contains("withheld"), "{status}");
+}
+
+#[test]
 fn new_rules_redact_what_is_already_stored() {
     let home = Home::new();
     let app = home.project("app");
