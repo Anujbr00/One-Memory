@@ -860,7 +860,7 @@ fn reads_in_another_process_write_nothing_while_a_writer_holds_the_lock() {
         "bbbb2222",
         &[user("v1", None, &app, "second session")],
     );
-    let mut sync = home.command(&["sync"]).spawn().unwrap();
+    let sync = home.command(&["sync"]).spawn().unwrap();
     let racing = home.run(&["status"]);
     let sync_out = sync.wait_with_output().unwrap();
     assert!(
