@@ -13,6 +13,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::adapters::{self, Adapter, Content, FileTouch, Kind, Message, Role, SessionRef, Sink};
+use crate::budget::Budget;
 use crate::config::Config;
 use crate::db::{NewMessage, SessionMeta, SessionWriter, Store, policy_epoch};
 use crate::lock::Lock;
@@ -53,6 +54,9 @@ pub struct Report {
     /// Deleted text is still in the store files because a reader held the
     /// log; the next sync finishes it. See `Store::purge`.
     pub purge_pending: bool,
+    /// A budget stopped the run (deadline, free space, entry/byte caps);
+    /// what loaded is committed, the rest waits for the next sync.
+    pub stopped: Option<String>,
 }
 
 /// Remembers the variables that source folders depend on, so that a sync
@@ -109,6 +113,14 @@ pub fn run(
         report.purge_pending = !store.purge()?;
     }
 
+    let mut budget = Budget::new();
+    let store_dir = store
+        .path()
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let stopped_early = !budget.free_ok(&store_dir);
+
     let loader = Loader {
         redactor: &redactor,
         excluder: &excluder,
@@ -116,9 +128,12 @@ pub fn run(
         store_tool_output: config.privacy.store_tool_output,
         policy_epoch: epoch,
     };
-    for tool in registry.tools.iter().filter(|tool| tool.enabled) {
+    'tools: for tool in registry.tools.iter().filter(|tool| tool.enabled) {
+        if stopped_early || budget.expired() {
+            break;
+        }
         // Folders seen now and folders `init` saw.
-        let (files, unreadable) = find(tool, &[env, &remembered])?;
+        let (files, unreadable) = find(tool, &[env, &remembered], &mut budget)?;
         if files.is_empty() && unreadable.is_empty() {
             continue;
         }
@@ -142,7 +157,11 @@ pub fn run(
             }
         };
         for session in sessions {
-            match caught(|| loader.load(store, &tool.id, adapter, &session)) {
+            if budget.expired() || !budget.free_ok(&store_dir) {
+                break 'tools;
+            }
+            let deadline = budget.attempt_deadline();
+            match caught(|| loader.load(store, &tool.id, adapter, &session, deadline)) {
                 Ok(Outcome::Loaded { messages }) => {
                     report.loaded += 1;
                     report.messages += messages;
@@ -184,8 +203,11 @@ pub fn run(
                 .any(|dir| excluder.excludes(Path::new(dir)))
         })
         .count();
+    report.stopped = budget.stop_reason().map(str::to_string);
     store.add_redactions(&redactor.counts())?;
-    store.set_state("last_sync_at", &redactor.text(&time::now().to_string()))?;
+    if report.stopped.is_none() {
+        store.set_state("last_sync_at", &redactor.text(&time::now().to_string()))?;
+    }
     Ok(report)
 }
 
@@ -223,7 +245,7 @@ fn skipped_line(at: Option<&str>) -> Option<i64> {
 
 /// Every file matching the tool's patterns under any of `envs`, and the paths
 /// that couldn't be listed.
-fn find(tool: &Tool, envs: &[Env]) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+fn find(tool: &Tool, envs: &[Env], budget: &mut Budget) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     let options = MatchOptions {
         require_literal_separator: true,
         ..MatchOptions::new()
@@ -231,7 +253,7 @@ fn find(tool: &Tool, envs: &[Env]) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
     // Keyed by real path, so a folder reached two ways is read once.
     let mut files = BTreeMap::new();
     let mut unreadable = BTreeSet::new();
-    for env in envs {
+    'envs: for env in envs {
         for (_, pattern) in tool.session_patterns(env)? {
             let Some(pattern) = pattern else {
                 continue;
@@ -247,7 +269,14 @@ fn find(tool: &Tool, envs: &[Env]) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
                             && let Ok(real) = fs::canonicalize(&path)
                             && real.is_file()
                         {
-                            files.entry(real).or_insert(path);
+                            if files.contains_key(&real) {
+                                continue;
+                            }
+                            let size = fs::metadata(&real).map_or(0, |m| m.len());
+                            if !budget.try_charge(size) {
+                                break 'envs;
+                            }
+                            files.insert(real, path);
                         }
                     }
                     Err(e) => {
@@ -296,6 +325,7 @@ impl Loader<'_> {
         tool: &str,
         adapter: &dyn Adapter,
         session: &SessionRef,
+        deadline: std::time::Instant,
     ) -> Result<Outcome> {
         let id = self.redactor.id(&session.external_id);
         let parent = session
@@ -335,7 +365,7 @@ impl Loader<'_> {
             first_prompt: None,
             forgotten: false,
         };
-        let loaded = match adapter.load(session, &mut writer) {
+        let loaded = match adapter.load(session, &mut writer, deadline) {
             Ok(loaded) => loaded,
             // Dropping the writer undoes whatever it wrote.
             Err(e) if e.is::<Excluded>() => return Ok(Outcome::Excluded),

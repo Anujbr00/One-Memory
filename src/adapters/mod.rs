@@ -7,6 +7,7 @@ pub mod claude;
 pub mod sqlite;
 
 use std::path::PathBuf;
+use std::time::Instant;
 
 use anyhow::Result;
 
@@ -19,7 +20,9 @@ pub trait Adapter: Send + Sync {
     fn list(&self, files: &[PathBuf]) -> Result<Vec<SessionRef>>;
 
     /// Reads one session, handing each message to `sink` as it is read.
-    fn load(&self, session: &SessionRef, sink: &mut dyn Sink) -> Result<Loaded>;
+    /// `deadline` bounds this one attempt: adapters must stop (and be
+    /// withheld) rather than run past it.
+    fn load(&self, session: &SessionRef, sink: &mut dyn Sink, deadline: Instant) -> Result<Loaded>;
 }
 
 /// The adapter for a registry `format`, if there is one yet.

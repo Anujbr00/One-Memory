@@ -11,6 +11,7 @@ publish = false
 anyhow = "1"
 clap = { version = "4.5", features = ["derive", "env"] }
 glob = "0.3"
+libc = "0.2"
 regex = "1"
 # "bundled" compiles SQLite (with FTS5) into the binary: no system dependency.
 rusqlite = { version = "0.44", features = ["bundled"] }

@@ -329,6 +329,7 @@ dependencies = [
  "anyhow",
  "clap",
  "glob",
+ "libc",
  "regex",
  "rusqlite",
  "serde",

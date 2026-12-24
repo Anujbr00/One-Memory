@@ -464,3 +464,14 @@ fn read_returns_messages_in_order_and_recent_is_newest_first() {
             .is_none()
     );
 }
+
+#[test]
+fn search_deadline_aborts_a_long_query() {
+    let (_dir, store) = store();
+    store.arm_deadline(std::time::Duration::ZERO).unwrap();
+    let run = store.conn.execute_batch(
+        "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 200000)
+         SELECT count(*) FROM c",
+    );
+    assert!(run.is_err(), "a zero budget must abort the query");
+}

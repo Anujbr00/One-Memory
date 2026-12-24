@@ -336,6 +336,12 @@ fn run_sync(out: &mut impl Write, config_file: &Path, registry_file: &Path) -> R
             plural(report.stored_excluded, "session")
         )?;
     }
+    if let Some(reason) = &report.stopped {
+        writeln!(
+            out,
+            "stopped   {reason}; what loaded is kept, the rest loads on the next sync"
+        )?;
+    }
     if report.purge_pending {
         writeln!(
             out,
