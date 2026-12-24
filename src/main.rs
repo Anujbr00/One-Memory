@@ -359,7 +359,7 @@ fn search(out: &mut impl Write, config_file: &Path, args: &SearchArgs) -> Result
     let redactor = Redactor::new(&config.privacy.redact_patterns)?;
     let epoch = policy_epoch(redactor.version(), config.privacy.store_tool_output);
     let query = args.query.join(" ");
-    let hits = store.search(&epoch, &query, args.limit.clamp(1, 100))?;
+    let (hits, _total) = store.search(&epoch, &query, args.limit.clamp(1, 100))?;
     if hits.is_empty() {
         writeln!(out, "no matches for {query}")?;
     }
