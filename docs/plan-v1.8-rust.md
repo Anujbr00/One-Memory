@@ -382,3 +382,38 @@ other adapters, backup/restore, machine sync, packaging. Known residuals to
 finish before any private import: directory-descriptor root binding, deadline /
 free-space / temp-byte budgets, a final assembled-string redaction scan, and
 the search-side surface for withheld reporting (same helper, built in 2B).
+
+**Residuals finished (24 December 2026).** All four items above are done
+(search/MCP landed in stage 2B; the other three as follows), so the
+pre-import residual list is empty:
+
+- *Directory-descriptor root binding* (`src/binding.rs`): every component
+  from `/` down is opened with `openat` + `O_NOFOLLOW` relative to the
+  previous directory descriptor; files open descriptor-relative and their
+  entries are rechecked after the read. `/` and the home directory itself
+  are refused as roots, and discovery refuses candidates whose folder is
+  or overlaps the store's own folder. Glob discovery stays a hint only —
+  nothing is ingested unless its directory binds. A file that changes
+  mid-read still withholds the session and retries on the next sync (C17),
+  rather than retrying in-load.
+- *Deadline / free-space / temp-byte budgets* (`src/budget.rs`): per run,
+  10,000 candidate entries and 8 GiB of source; per session, 2 GiB of
+  temporary data; 120 s per source attempt and 30 min per sync (the run
+  stops safely with what it committed kept); 5 s per search/read query via
+  a progress handler; and a free-space floor of 5 GiB plus 256 MiB checked
+  before loading. `MEMORYD_SYNC_DEADLINE_SECS` /
+  `MEMORYD_ATTEMPT_DEADLINE_SECS` (clamped to those maxima) and
+  `MEMORYD_MIN_FREE_BYTES` override them for tests and operators.
+- *Final assembled-string redaction scan* (`src/redact.rs`): matching is
+  iterative (passes until the text stops changing, at most four), and
+  `final_scan`/`scan_json` re-scan assembled output — MCP payloads and
+  errors, CLI search lines, `status` withheld/problem lines — so a secret
+  split across pieces at ingest or left in a stored row by older rules is
+  still removed on the way out.
+- *Forget under a reader* (verified the same day): with a `serve` running
+  but idle between calls, forget purges immediately and the text is gone
+  from the database, WAL and `-shm` files at once. When a reader's
+  snapshot blocks the WAL truncate, forget commits the deletion, waits
+  briefly for the reader, then says `purge pending` (its text meanwhile
+  sits in the not-yet-checkpointed database pages — never in the `-shm`
+  index), `status` shows `purge pending` until the next sync finishes it.

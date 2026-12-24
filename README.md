@@ -76,6 +76,16 @@ A hash of each ID remains,
 to stop a later `sync` bringing it back. The tool's own files are not touched,
 and copies made by your backups or filesystem snapshots are out of reach.
 
+## Limits
+
+A sync stops itself (keeping what it already loaded) rather than run away:
+at most 10,000 candidate files and 8 GiB of source per run, 2 GiB per
+session, 120 seconds per source file, 30 minutes per sync, and it will not
+load anything new when the disk has under about 5 GiB free. Searches give
+up after 5 seconds. The deadlines and the free-space floor can be shortened
+with the `MEMORYD_SYNC_DEADLINE_SECS`, `MEMORYD_ATTEMPT_DEADLINE_SECS` and
+`MEMORYD_MIN_FREE_BYTES` environment variables.
+
 ## Configuration
 
 `memoryd init` writes `~/.config/memoryd/config.toml`; every key is optional.
