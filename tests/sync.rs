@@ -877,7 +877,7 @@ fn mcp_caps_paging_and_notices() {
     let app = home.project("app");
     let mut records = Vec::new();
     for i in 0..30 {
-        let text = format!("payloadword{i:03} {}", "filler ".repeat(60));
+        let text = format!("payloadword fill{i:03} {}", "filler ".repeat(60));
         let parent = (i > 0).then(|| format!("u{}", i - 1));
         records.push(user(&format!("u{i}"), parent.as_deref(), &app, &text));
     }
@@ -970,13 +970,13 @@ fn mcp_caps_paging_and_notices() {
         page1["messages"][0]["content"]
             .as_str()
             .unwrap()
-            .contains("payloadword000")
+            .contains("fill000")
     );
     assert!(
         page1["messages"][4]["content"]
             .as_str()
             .unwrap()
-            .contains("payloadword004")
+            .contains("fill004")
     );
     assert_eq!(page1["truncated"], true);
     let page2 = payload(3);
@@ -984,7 +984,7 @@ fn mcp_caps_paging_and_notices() {
         page2["messages"][0]["content"]
             .as_str()
             .unwrap()
-            .contains("payloadword005")
+            .contains("fill005")
     );
     let last = payload(4);
     assert_eq!(last["messages"].as_array().unwrap().len(), 5);
