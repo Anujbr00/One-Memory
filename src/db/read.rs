@@ -41,7 +41,7 @@ impl Store {
     pub(crate) fn arm_deadline(&self, budget: Duration) -> Result<()> {
         let started = Instant::now();
         self.conn
-            .progress_handler(1024, Some(move |_| started.elapsed() < budget))?;
+            .progress_handler(1024, Some(move || started.elapsed() < budget))?;
         Ok(())
     }
 
