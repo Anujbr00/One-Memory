@@ -1677,8 +1677,9 @@ fn rewound_messages_are_kept_and_marked() {
 }
 
 #[test]
-fn search_hides_rewound_and_tool_messages_by_default() {
-    // M6: undone and tool rows are stored but stay out of search until asked.
+fn search_hides_rewound_tool_and_system_messages_by_default() {
+    // M6: undone, tool and system rows are stored but stay out of search
+    // until asked; the default sees user and assistant text only.
     let home = Home::new();
     let app = home.project("app");
     // Tool output is stored in this test, so its search visibility is tested.
@@ -1699,12 +1700,23 @@ fn search_hides_rewound_and_tool_messages_by_default() {
                 json!({"command": "run toolcallword"}),
             ),
             tool_result("r1", "a2", &app, "toolresultword output"),
+            user(
+                "u4",
+                Some("r1"),
+                &app,
+                "<task-notification>systemword finished at /tmp/out.txt</task-notification>",
+            ),
         ],
     );
     home.ok(&["sync"]);
     assert_eq!(
         home.query("SELECT count(*) FROM messages WHERE undone = 1"),
         1
+    );
+    assert_eq!(
+        home.query("SELECT count(*) FROM messages WHERE role = 'system'"),
+        1,
+        "the task notification is stored as a system row"
     );
 
     for word in ["rewoundword", "toolcallword", "toolresultword"] {
@@ -1730,6 +1742,20 @@ fn search_hides_rewound_and_tool_messages_by_default() {
         home.ok(&["search", "--include-tools", "rewoundword"])
             .contains("no matches"),
         "tools alone do not surface rewound text"
+    );
+    assert!(
+        home.ok(&["search", "systemword"]).contains("no matches"),
+        "system rows are hidden by default"
+    );
+    assert!(
+        home.ok(&["search", "--include-tools", "systemword"])
+            .contains("no matches"),
+        "tools alone do not surface system rows"
+    );
+    assert!(
+        home.ok(&["search", "--include-system", "systemword"])
+            .contains("abab1212"),
+        "system rows return on --include-system"
     );
 
     // The MCP search tool takes the same explicit options.
@@ -1758,6 +1784,25 @@ fn search_hides_rewound_and_tool_messages_by_default() {
         payload_of(&tools)["results"].as_array().unwrap().len(),
         1,
         "{tools}"
+    );
+    let system_hidden = search(5, json!({"query": "systemword"}));
+    assert!(
+        payload_of(&system_hidden)["results"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "system rows hidden by default over MCP: {system_hidden}"
+    );
+    let shown_system = search(6, json!({"query": "systemword", "include_system": true}));
+    let shown_system = payload_of(&shown_system);
+    assert_eq!(
+        shown_system["results"].as_array().unwrap().len(),
+        1,
+        "{shown_system}"
+    );
+    assert_eq!(
+        shown_system["results"][0]["role"], "system",
+        "{shown_system}"
     );
     serve.finish();
 }

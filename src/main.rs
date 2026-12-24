@@ -63,6 +63,9 @@ struct SearchArgs {
     /// Include tool calls and tool results (hidden by default)
     #[arg(long)]
     include_tools: bool,
+    /// Include system rows such as task notifications (hidden by default)
+    #[arg(long)]
+    include_system: bool,
 }
 
 #[derive(Args)]
@@ -386,6 +389,7 @@ fn search(out: &mut impl Write, config_file: &Path, args: &SearchArgs) -> Result
     let options = SearchOptions {
         include_undone: args.include_undone,
         include_tools: args.include_tools,
+        include_system: args.include_system,
     };
     let (hits, _total) = store.search(&epoch, &query, args.limit.clamp(1, 100), options)?;
     if hits.is_empty() {

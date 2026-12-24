@@ -486,9 +486,10 @@ fn read_returns_messages_in_order_and_recent_is_newest_first() {
 }
 
 #[test]
-fn search_hides_undone_and_tool_rows_unless_asked() {
-    // M6: rewound (undone) messages and tool rows stay stored but are out
-    // of default search; each kind returns only on its explicit option.
+fn search_hides_undone_tool_and_system_rows_unless_asked() {
+    // M6: rewound (undone) messages, tool rows and system rows stay stored
+    // but are out of default search; each kind returns only on its
+    // explicit option. Default search sees user and assistant text only.
     let (_dir, mut store) = store();
     {
         let conn = &store.conn;
@@ -506,11 +507,17 @@ fn search_hides_undone_and_tool_rows_unless_asked() {
             "tool_call",
             "{\"command\": \"toolcallword\"}",
         );
+        add_message(conn, 4, "system", "text", "systemword notification");
     }
     let mut find =
         |query: &str, options: SearchOptions| store.search("e1", query, 10, options).unwrap();
     let plain = SearchOptions::default();
-    for query in ["rewoundword", "toolresultword", "toolcallword"] {
+    for query in [
+        "rewoundword",
+        "toolresultword",
+        "toolcallword",
+        "systemword",
+    ] {
         let (hits, total) = find(query, plain);
         assert!(hits.is_empty() && total == 0, "default hides {query}");
     }
@@ -530,13 +537,23 @@ fn search_hides_undone_and_tool_rows_unless_asked() {
     assert_eq!(find("toolresultword", tools).1, 1);
     assert_eq!(find("toolcallword", tools).1, 1);
     assert_eq!(find("rewoundword", tools).1, 0, "still no undone");
+    assert_eq!(find("systemword", tools).1, 0, "still no system rows");
+
+    let system = SearchOptions {
+        include_system: true,
+        ..Default::default()
+    };
+    assert_eq!(find("systemword", system).1, 1);
+    assert_eq!(find("toolresultword", system).1, 0, "still no tools");
 
     let both = SearchOptions {
         include_undone: true,
         include_tools: true,
+        ..Default::default()
     };
     assert_eq!(find("rewoundword", both).1, 1);
     assert_eq!(find("toolcallword", both).1, 1);
+    assert_eq!(find("systemword", both).1, 0, "system stays opt-in");
 }
 
 #[test]

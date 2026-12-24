@@ -40,12 +40,15 @@ pub struct MessageRow {
 }
 
 /// What a search may see beyond plain visible text (plan 2B): messages the
-/// user rewound past (`undone`) and tool calls/results are hidden unless
-/// the caller explicitly asks for them (M6).
+/// user rewound past (`undone`), tool calls/results, and system rows (task
+/// notifications, compact summaries) are hidden unless the caller
+/// explicitly asks for them (M6), so default search sees user and
+/// assistant text only.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SearchOptions {
     pub include_undone: bool,
     pub include_tools: bool,
+    pub include_system: bool,
 }
 
 impl Store {

@@ -212,6 +212,7 @@ fn tools() -> Value {
                     "query": { "type": "string", "description": "Words to find, e.g. `replace rows`." },
                     "include_undone": { "type": "boolean", "default": false, "description": "Also match messages the user rewound past (hidden by default)." },
                     "include_tools": { "type": "boolean", "default": false, "description": "Also match tool calls and tool results (hidden by default)." },
+                    "include_system": { "type": "boolean", "default": false, "description": "Also match system rows such as task notifications and compact summaries (hidden by default)." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100, "default": 20 },
                     "max_bytes": { "type": "integer", "minimum": 512, "maximum": 24576, "description": "Byte cap for this call's result (default 8192, at most 24576). Cut results say so." }
                 },
@@ -285,7 +286,8 @@ fn tool_search(args: &Value, live: &mut Live<'_>, epoch: &str) -> Result<Value> 
         .context("search needs a `query` string")?;
     ensure!(!query.trim().is_empty(), "search needs a `query` string");
     let limit = limit_arg(args, DEFAULT_LIMIT, 100);
-    // Undone and tool rows are hidden unless explicitly asked for (M6).
+    // Undone, tool and system rows are hidden unless explicitly asked
+    // for (M6), so the default sees user and assistant text only.
     let options = SearchOptions {
         include_undone: args
             .get("include_undone")
@@ -293,6 +295,10 @@ fn tool_search(args: &Value, live: &mut Live<'_>, epoch: &str) -> Result<Value> 
             .unwrap_or(false),
         include_tools: args
             .get("include_tools")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        include_system: args
+            .get("include_system")
             .and_then(Value::as_bool)
             .unwrap_or(false),
     };
