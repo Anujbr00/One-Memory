@@ -213,7 +213,7 @@ mod tests {
 
         let mut budget =
             Budget::with_limits(Duration::from_secs(60), Duration::from_secs(5), 10, 100, 0);
-        assert!(budget.try_charge(101) == false);
+        assert!(!budget.try_charge(101), "byte cap");
         assert!(
             budget.stop_reason().unwrap().contains("source"),
             "{:?}",
