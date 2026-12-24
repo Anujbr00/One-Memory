@@ -783,7 +783,7 @@ mod tests {
 
     #[test]
     fn a_private_key_and_a_data_blob_count_under_their_categories() {
-        let body = "MIIEowIBAAKCAQEA0Z3VS5JJ".repeat(48);
+        let body = "MIIEowIBAAKCAQEA0Z3VS5JJ".repeat(20);
         let key =
             format!("-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----\n");
         let blob = "QUJD".repeat(300);
