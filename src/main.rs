@@ -41,10 +41,22 @@ enum Command {
     Tools,
     /// Read new and changed sessions into memory
     Sync,
+    /// Find messages by words or parts of identifiers
+    Search(SearchArgs),
     /// Delete sessions from memory for good; with no arguments, list recent ones
     Forget(Forget),
     /// Serve the MCP tools over stdio (stage 2B)
     Serve,
+}
+
+#[derive(Args)]
+struct SearchArgs {
+    /// Words to find; every word must match, identifier parts count
+    #[arg(value_name = "QUERY", required = true)]
+    query: Vec<String>,
+    /// Most matches to print
+    #[arg(long, default_value_t = 20, value_name = "N")]
+    limit: usize,
 }
 
 #[derive(Args)]
@@ -97,6 +109,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Status => status(out, &config_file, &registry_file),
         Command::Tools => tools(out, &registry_file),
         Command::Sync => run_sync(out, &config_file, &registry_file),
+        Command::Search(args) => search(out, &config_file, &args),
         Command::Forget(args) => forget(out, &config_file, &args),
         Command::Serve => bail!("`serve` is not built yet; it arrives in stage 2B"),
     }
@@ -223,24 +236,7 @@ fn status(out: &mut impl Write, config_file: &Path, registry_file: &Path) -> Res
         let redactor = Redactor::new(&config.privacy.redact_patterns)?;
         let epoch = policy_epoch(redactor.version(), config.privacy.store_tool_output);
         let withheld = store.withheld(&epoch)?;
-        if !withheld.is_empty() {
-            writeln!(
-                out,
-                "withheld  {} (not visible; run `memoryd sync`):",
-                plural(withheld.len(), "session")
-            )?;
-            for session in &withheld {
-                let locator = session
-                    .locator
-                    .as_deref()
-                    .map_or_else(String::new, |locator| format!(" ({locator})"));
-                writeln!(
-                    out,
-                    "    {}:{} [{}] {}{locator}",
-                    session.tool, session.external_id, session.category, session.reason
-                )?;
-            }
-        }
+        show_withheld(out, &withheld, "not visible; run `memoryd sync`")?;
     }
     let problems = store.problems()?;
     if !problems.is_empty() {
@@ -327,6 +323,69 @@ fn run_sync(out: &mut impl Write, config_file: &Path, registry_file: &Path) -> R
     }
     if let Some(error) = report.purge_error {
         bail!(error);
+    }
+    Ok(())
+}
+
+/// `memoryd search`: read-only, and withheld sessions are reported with
+/// their reasons instead of being silently omitted (C17).
+fn search(out: &mut impl Write, config_file: &Path, args: &SearchArgs) -> Result<()> {
+    let config = Config::load(config_file)?;
+    let database = config.database_path(&process_env)?;
+    if !database.exists() {
+        writeln!(out, "nothing is stored yet; run `memoryd sync` first")?;
+        return Ok(());
+    }
+    let _lock = lock::acquire_shared_if_present(
+        database.parent().context("the database has no folder")?,
+        Duration::from_secs(5),
+    )?;
+    let store = Store::open_readonly(&database)?;
+    let version = store.schema_version()?;
+    ensure!(
+        version >= 3,
+        "database schema v{version}; run `memoryd sync` to migrate it"
+    );
+    let redactor = Redactor::new(&config.privacy.redact_patterns)?;
+    let epoch = policy_epoch(redactor.version(), config.privacy.store_tool_output);
+    let query = args.query.join(" ");
+    let hits = store.search(&epoch, &query, args.limit.clamp(1, 100))?;
+    if hits.is_empty() {
+        writeln!(out, "no matches for {query}")?;
+    }
+    for hit in &hits {
+        let when = hit.created_at.map(time::date).unwrap_or_default();
+        writeln!(
+            out,
+            "{}:{}  {when}  {}  {}",
+            hit.tool, hit.external_id, hit.role, hit.excerpt
+        )?;
+    }
+    let withheld = store.withheld(&epoch)?;
+    show_withheld(out, &withheld, "not shown; run `memoryd sync`")?;
+    Ok(())
+}
+
+/// Withheld sessions and why (C17), shared by `status` and `search`.
+fn show_withheld(out: &mut impl Write, withheld: &[db::WithheldSession], note: &str) -> Result<()> {
+    if withheld.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "withheld  {} ({note}):",
+        plural(withheld.len(), "session")
+    )?;
+    for session in withheld {
+        let locator = session
+            .locator
+            .as_deref()
+            .map_or_else(String::new, |locator| format!(" ({locator})"));
+        writeln!(
+            out,
+            "    {}:{} [{}] {}{locator}",
+            session.tool, session.external_id, session.category, session.reason
+        )?;
     }
     Ok(())
 }
