@@ -466,6 +466,55 @@ fn planted_secrets_reach_no_file() {
 }
 
 #[test]
+fn a_secret_split_across_blocks_is_redacted_whole() {
+    // M3: neither half matches a rule alone; joined, they are one secret.
+    // Per-block redaction used to store both halves.
+    let home = Home::new();
+    let app = home.project("app");
+    let secret = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
+    let (head, tail) = secret.split_at(secret.len() / 2);
+    let assistant_blocks = record(
+        "assistant",
+        "a1",
+        Some("u1"),
+        &app,
+        json!([
+            {"type": "text", "text": format!("deploy {head}")},
+            {"type": "text", "text": format!("{tail} now")},
+        ]),
+    );
+    let result_blocks = json!({
+        "type": "user", "uuid": "r1", "parentUuid": "a2", "cwd": app,
+        "message": {"role": "user", "content": [{"type": "tool_result",
+            "tool_use_id": "call-a2",
+            "content": [
+                {"type": "text", "text": format!("output {head}")},
+                {"type": "text", "text": format!("{tail} done")},
+            ]}]},
+    });
+    home.session(
+        &app,
+        "aaaa1111",
+        &[
+            user("u1", None, &app, "start"),
+            assistant_blocks,
+            tool_call("a2", "a1", &app, "Bash", json!({"command": "make"})),
+            result_blocks,
+        ],
+    );
+    // Tool output is stored in this test, so its blocks are scanned too.
+    home.config("[privacy]\nstore_tool_output = true\n");
+    let out = home.ok(&["sync"]);
+    assert!(out.contains("loaded    1 session"), "{out}");
+    assert!(!home.data_contains(head), "first half reached disk");
+    assert!(!home.data_contains(tail), "second half reached disk");
+    assert!(home.data_contains("[redacted]"));
+    assert!(home.data_contains("deploy"));
+    // The split assistant record is stored once, joined and redacted.
+    assert_eq!(home.query("SELECT count(*) FROM messages"), 4);
+}
+
+#[test]
 fn tool_output_bodies_are_not_stored_by_default() {
     let home = Home::new();
     let app = home.project("app");

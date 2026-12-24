@@ -432,6 +432,7 @@ impl Loader<'_> {
             messages: 0,
             first_prompt: None,
             forgotten: false,
+            pending: Vec::new(),
         };
         let loaded = match adapter.load(session, &mut writer, deadline) {
             Ok(loaded) => loaded,
@@ -456,6 +457,9 @@ impl Loader<'_> {
                 return Ok(Outcome::Withheld { skipped: 0 });
             }
         };
+        // Text blocks buffered for a joint redaction scan go out now, before
+        // anything below reads the writer's counts.
+        writer.flush_pending()?;
         if loaded.skipped > 0 {
             // C17: publish nothing from a damaged or partial read. Dropping
             // the writer rolls its transaction back, so the prior snapshot
@@ -591,6 +595,85 @@ struct Writer<'a> {
     first_prompt: Option<Redacted>,
     /// Whether a message was left out because `forget` removed it.
     forgotten: bool,
+    /// Consecutive text blocks of one source record, held until the record
+    /// ends so redaction scans across their boundaries (M3).
+    pending: Vec<PendingText>,
+}
+
+/// One text block awaiting its record-mates, still unredacted.
+struct PendingText {
+    external_id: SafeId,
+    /// File, line and block in the source; only file and line group blocks.
+    position: (usize, u64, usize),
+    role: Role,
+    kind: Kind,
+    tool_name: Option<String>,
+    text: String,
+    created_at: Option<i64>,
+    undone: bool,
+}
+
+impl Writer<'_> {
+    /// Writes the buffered blocks. Each block is redacted on its own unless
+    /// the blocks joined redact differently — a secret straddling a
+    /// boundary — in which case the joined text is stored once, in the
+    /// first block's row, and the rest are dropped.
+    fn flush_pending(&mut self) -> Result<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let redactor = self.loader.redactor;
+        if pending.len() == 1 {
+            let block = pending.into_iter().next().expect("one");
+            let content = redactor.text(&block.text);
+            return self.store(block, content);
+        }
+        let each: Vec<Redacted> = pending.iter().map(|b| redactor.text(&b.text)).collect();
+        let joined_raw: String = pending.iter().map(|b| b.text.as_str()).collect();
+        let joined = redactor.text(&joined_raw);
+        let concat: String = each.iter().map(|r| r.as_str()).collect();
+        if joined.as_str() == concat {
+            for (block, content) in pending.into_iter().zip(each) {
+                self.store(block, content)?;
+            }
+        } else {
+            let mut blocks = pending.into_iter();
+            let first = blocks.next().expect("many");
+            self.store(first, joined)?;
+        }
+        Ok(())
+    }
+
+    /// Stores one already-redacted text block.
+    fn store(&mut self, block: PendingText, content: Redacted) -> Result<()> {
+        if content.is_blank() {
+            return Ok(());
+        }
+        let prompt = (block.role == Role::User && block.kind == Kind::Text)
+            .then(|| content.clone());
+        let tool_name = block
+            .tool_name
+            .map(|name| self.loader.redactor.text(&name));
+        let stored = self.session.message(NewMessage {
+            external_id: block.external_id,
+            role: block.role,
+            kind: block.kind,
+            tool_name,
+            content,
+            created_at: block.created_at,
+            undone: block.undone,
+            source_line: i64::try_from(block.position.1).ok(),
+            source_block: i64::try_from(block.position.2).ok(),
+        })?;
+        if stored {
+            self.messages += 1;
+            self.first_prompt = self.first_prompt.take().or(prompt);
+        } else {
+            self.forgotten = true;
+        }
+        Ok(())
+    }
 }
 
 impl Sink for Writer<'_> {
@@ -603,6 +686,48 @@ impl Sink for Writer<'_> {
     }
 
     fn message(&mut self, message: Message) -> Result<()> {
+        // Text blocks of one record are buffered until the record ends, so
+        // a secret split across blocks is redacted whole (M3), not stored
+        // in halves no rule can see.
+        if message.kind == Kind::Text && matches!(message.content, Content::Text(_)) {
+            let Message {
+                id,
+                position,
+                role,
+                kind,
+                tool_name,
+                content,
+                created_at,
+                undone,
+            } = message;
+            let Content::Text(text) = content else {
+                return Ok(());
+            };
+            let redactor = self.loader.redactor;
+            let same_record = self
+                .pending
+                .last()
+                .is_some_and(|b| b.position.0 == position.0 && b.position.1 == position.1);
+            if !same_record && !self.pending.is_empty() {
+                self.flush_pending()?;
+            }
+            let external_id = match &id {
+                Some(id) => redactor.id(id),
+                None => SafeId::local(position),
+            };
+            self.pending.push(PendingText {
+                external_id,
+                position,
+                role,
+                kind,
+                tool_name,
+                text,
+                created_at,
+                undone,
+            });
+            return Ok(());
+        }
+        self.flush_pending()?;
         let redactor = self.loader.redactor;
         let mut content = match &message.content {
             Content::Text(text) => redactor.text(text),
