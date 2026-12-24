@@ -140,28 +140,55 @@ pub fn run(
             &mut budget,
             store_home.as_deref(),
         )?;
-        if files.is_empty() && unreadable.is_empty() {
-            continue;
-        }
         let Some(adapter) = adapters::for_format(&tool.format) else {
             if !files.is_empty() {
                 report.unread.push(tool.name.clone());
             }
             continue;
         };
+        // Failures are re-recorded from scratch each sync, so a source that
+        // is gone (or readable again) does not leave a stale problem behind.
         store.clear_failures(&tool.id)?;
         for path in unreadable {
             report.failed += 1;
             loader.record_failure(store, tool, adapter, &path, "could not be listed")?;
         }
-        let sessions = match caught(|| adapter.list(&files)) {
-            Ok(sessions) => sessions,
+        if files.is_empty() {
+            continue;
+        }
+        let listed = match caught(|| adapter.list(&files)) {
+            Ok(listed) => listed,
             Err(error) => {
                 report.failed += 1;
                 loader.record_failure(store, tool, adapter, &files[0], &error)?;
                 continue;
             }
         };
+        // A skipped source is a reported problem, and its session — prior
+        // snapshot included — is withheld until a clean read: never a
+        // silent skip, never stale text left searchable (H1/M2).
+        for skipped in &listed.skipped {
+            report.failed += 1;
+            loader.record_failure(store, tool, adapter, &skipped.path, &skipped.reason)?;
+            if let Some(external_id) = &skipped.external_id {
+                let session = SessionRef {
+                    external_id: external_id.clone(),
+                    parent_external_id: skipped.parent_external_id.clone(),
+                    files: vec![skipped.path.clone()],
+                    fingerprint: String::new(),
+                };
+                loader.withhold_session(
+                    store,
+                    &tool.id,
+                    &session,
+                    "unreadable",
+                    &loader.redactor.text(&skipped.reason),
+                    None,
+                    None,
+                )?;
+            }
+        }
+        let sessions = listed.sessions;
         for session in sessions {
             if budget.expired() || !budget.free_ok(&store_dir) {
                 break 'tools;
@@ -284,29 +311,40 @@ fn find(
                             .file_name()
                             .and_then(|name| name.to_str())
                             .is_some_and(|name| !tool.excludes(name));
-                        if wanted
-                            && let Ok(real) = fs::canonicalize(&path)
-                            && real.is_file()
-                        {
-                            let parent = real.parent().unwrap_or(&real);
-                            let forbidden = home_dir.as_deref() == Some(parent)
-                                || store_dir.is_some_and(|dir| {
-                                    parent == dir
-                                        || parent.starts_with(dir)
-                                        || dir.starts_with(parent)
-                                });
-                            if forbidden {
-                                unreadable.insert(path.clone());
+                        if wanted {
+                            // Keyed by real path when there is one, so a
+                            // folder reached two ways is read once. A match
+                            // that cannot be canonicalized (broken link,
+                            // vanished mid-glob) or is not a regular file
+                            // still goes to the adapter, whose list reports
+                            // it as skipped and withholds its session —
+                            // discovery must not drop it silently (H1/M2).
+                            // Only a forbidden root stops here, already loud.
+                            let real = fs::canonicalize(&path).ok();
+                            if let Some(real) = &real {
+                                let parent = real.parent().unwrap_or(real);
+                                let forbidden = home_dir.as_deref() == Some(parent)
+                                    || store_dir.is_some_and(|dir| {
+                                        parent == dir
+                                            || parent.starts_with(dir)
+                                            || dir.starts_with(parent)
+                                    });
+                                if forbidden {
+                                    unreadable.insert(path.clone());
+                                    continue;
+                                }
+                            }
+                            let key = real.unwrap_or_else(|| path.clone());
+                            if files.contains_key(&key) {
                                 continue;
                             }
-                            if files.contains_key(&real) {
-                                continue;
-                            }
-                            let size = fs::metadata(&real).map_or(0, |m| m.len());
+                            let size = fs::metadata(&key).map_or(0, |meta| {
+                                if meta.is_file() { meta.len() } else { 0 }
+                            });
                             if !budget.try_charge(size) {
                                 break 'envs;
                             }
-                            files.insert(real, path);
+                            files.insert(key, path);
                         }
                     }
                     Err(e) => {
