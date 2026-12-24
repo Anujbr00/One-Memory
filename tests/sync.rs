@@ -714,6 +714,145 @@ fn search_finds_identifier_parts_and_reports_withheld() {
 }
 
 #[test]
+fn mcp_serves_search_recent_and_read_only() {
+    let home = Home::new();
+    let app = home.project("app");
+    home.session(
+        &app,
+        "aaaa1111",
+        &[
+            user("u1", None, &app, "call replace_rows to flatten"),
+            assistant("a1", "u1", &app, "done, rows replaced"),
+        ],
+    );
+    let broken = home.transcript(&app, "bbbb2222");
+    fs::write(&broken, "{broken\n").unwrap();
+    home.ok(&["sync"]);
+
+    let dir = home.data();
+    let listing = || {
+        let mut found = BTreeMap::new();
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            found.insert(
+                path.file_name().unwrap().to_string_lossy().into_owned(),
+                fs::read(&path).unwrap(),
+            );
+        }
+        found
+    };
+    let before = listing();
+
+    let mut child = home
+        .command(&["serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let requests = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "search", "arguments": {"query": "replace"}}}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "search", "arguments": {"query": "replace_rows"}}}),
+        json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "recent", "arguments": {}}}),
+        json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "read", "arguments": {"session": "claude-code:aaaa1111"}}}),
+        json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "read", "arguments": {"session": "claude-code:bbbb2222"}}}),
+        json!({"jsonrpc": "2.0", "id": 8, "method": "tools/call", "params": {"name": "drop_table", "arguments": {}}}),
+        json!({"jsonrpc": "2.0", "id": 9, "method": "bogus/method"}),
+    ];
+    for request in &requests {
+        writeln!(input, "{request}").unwrap();
+    }
+    drop(input);
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 9, "the notification gets no reply: {lines:?}");
+    let by_id = |id: i64| {
+        lines
+            .iter()
+            .find(|line| line["id"] == id)
+            .unwrap_or_else(|| panic!("no answer for id {id}"))
+            .clone()
+    };
+    let payload = |id: i64| by_id(id)["result"]["structuredContent"].clone();
+
+    assert_eq!(by_id(1)["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "memoryd");
+
+    // Exactly the three read-only tools (C18).
+    let names: Vec<&str> = by_id(2)["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["search", "recent", "read"]);
+
+    // C10 through MCP: a part of the identifier, and the whole identifier.
+    for id in [3, 4] {
+        let found = payload(id);
+        assert_eq!(
+            found["results"][0]["session"], "claude-code:aaaa1111",
+            "{found}"
+        );
+        assert_eq!(
+            found["withheld"][0]["session"], "claude-code:bbbb2222",
+            "{found}"
+        );
+        assert_eq!(found["withheld"][0]["category"], "incomplete", "{found}");
+    }
+
+    let recent = payload(5);
+    assert_eq!(
+        recent["sessions"][0]["session"], "claude-code:aaaa1111",
+        "{recent}"
+    );
+    assert_eq!(
+        recent["withheld"][0]["session"], "claude-code:bbbb2222",
+        "{recent}"
+    );
+
+    let read = payload(6);
+    assert_eq!(read["messages"].as_array().unwrap().len(), 2, "{read}");
+    assert!(
+        read["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("replace_rows"),
+        "{read}"
+    );
+
+    // Reading a withheld session: no messages, but the reason is reported.
+    let withheld_read = payload(7);
+    assert_eq!(
+        withheld_read["messages"].as_array().unwrap().len(),
+        0,
+        "{withheld_read}"
+    );
+    assert_eq!(
+        withheld_read["withheld"][0]["session"], "claude-code:bbbb2222",
+        "{withheld_read}"
+    );
+
+    assert_eq!(by_id(8)["error"]["code"], -32602, "unknown tool");
+    assert_eq!(by_id(9)["error"]["code"], -32601, "unknown method");
+
+    assert_eq!(listing(), before, "serve wrote nothing to the store");
+}
+
+#[test]
 fn rewound_messages_are_kept_and_marked() {
     let home = Home::new();
     let app = home.project("app");
