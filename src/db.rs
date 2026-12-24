@@ -10,8 +10,9 @@ mod tests;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -48,6 +49,16 @@ pub fn policy_epoch(redaction_version: &str, store_tool_output: bool) -> String 
 pub struct Store {
     conn: Connection,
     wal: PathBuf,
+    /// Temp snapshot directory behind a read-only open; removed on drop.
+    snapshot: Option<PathBuf>,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        if let Some(dir) = &self.snapshot {
+            let _ = fs::remove_dir_all(dir);
+        }
+    }
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -151,43 +162,31 @@ impl Store {
         Ok(Store {
             conn,
             wal: wal.into(),
+            snapshot: None,
         })
     }
 
-    /// Opens the store read-only: no migration, no journal writes, and no
-    /// statement may write (`query_only`). A database that needs crash
-    /// recovery simply fails to open here; callers report `recovery-required`
-    /// instead of opening it read-write (C12).
+    /// Opens the store read-only: no migration, and no writes anywhere near
+    /// the live files (C11/C12).
     ///
-    /// A plain read-only WAL open creates `-shm` (and an empty `-wal`). When
-    /// the WAL is empty — the clean state after a writer closes — every
-    /// committed byte is in the main file, so an `immutable=1` open reads it
-    /// while creating nothing. With a non-empty WAL a normal read-only open
-    /// is used instead and recovery may need its scratch files.
+    /// A plain read-only WAL open creates `-shm` (and an empty `-wal`) next
+    /// to the database, and `immutable=1` is approved only for clean source
+    /// SQLite files, never for this live store. So the database — and the
+    /// WAL, when it holds bytes — is copied to a private temp snapshot and
+    /// that copy is opened read-only; the copy is dropped with the store.
+    /// Callers hold a shared lock when one is present, and the copy is
+    /// stat-checked across the copy so a store that changed underneath
+    /// errors instead of being read torn.
     pub fn open_readonly(path: &Path) -> Result<Store> {
-        let mut wal = OsString::from(path);
-        wal.push("-wal");
-        let wal_path = PathBuf::from(&wal);
-        let wal_bytes = fs::metadata(&wal_path).map_or(0, |meta| meta.len());
-        let conn = if wal_bytes == 0 {
-            let shown = path.display().to_string();
-            let shown = shown
-                .replace('%', "%25")
-                .replace('?', "%3F")
-                .replace('#', "%23");
-            Connection::open_with_flags(
-                format!("file:{shown}?mode=ro&immutable=1"),
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
-            )
-        } else {
-            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        }
-        .with_context(|| format!("opening {} read-only", path.display()))?;
+        let (dir, copy, wal_copy) = snapshot_copy(path)?;
+        let conn = Connection::open_with_flags(&copy, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("opening {} read-only", path.display()))?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;")?;
         Ok(Store {
             conn,
-            wal: wal_path,
+            wal: wal_copy,
+            snapshot: Some(dir),
         })
     }
 
@@ -818,6 +817,84 @@ impl SessionWriter<'_> {
         self.tx.commit()?;
         Ok(())
     }
+}
+
+/// Identity and stamps of one file, for change detection across a copy.
+type Stamp = (u64, i64, i64, i64, i64, u64);
+
+fn stamp_of(meta: &fs::Metadata) -> Stamp {
+    (
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+        meta.ino(),
+    )
+}
+
+fn stamp(path: &Path) -> Result<Option<Stamp>> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(Some(stamp_of(&meta))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+/// Copies the database (and its WAL, when non-empty) into a fresh private
+/// temp directory and returns that directory and the copy paths. The
+/// originals are stat-checked before and after; a change aborts the copy.
+fn snapshot_copy(path: &Path) -> Result<(PathBuf, PathBuf, PathBuf)> {
+    let mut wal = OsString::from(path);
+    wal.push("-wal");
+    let wal_path = PathBuf::from(wal);
+    let before_db = stamp(path)?.context(format!("opening {} read-only", path.display()))?;
+    let before_wal = stamp(&wal_path)?;
+    let wal_bytes = before_wal.map_or(0, |stamp| stamp.0);
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = loop {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "memoryd-read-{}-{n}-{}",
+            std::process::id(),
+            time::now()
+        ));
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => break dir,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("creating {}", dir.display()));
+            }
+        }
+    };
+    let copied = |dir: &Path| -> Result<(PathBuf, PathBuf)> {
+        let copy = dir.join("memory.db");
+        fs::copy(path, &copy).with_context(|| format!("copying {} for reading", path.display()))?;
+        fs::set_permissions(&copy, fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("copying {} for reading", path.display()))?;
+        let wal_copy = dir.join("memory.db-wal");
+        if wal_bytes > 0 {
+            fs::copy(&wal_path, &wal_copy)
+                .with_context(|| format!("copying {} for reading", wal_path.display()))?;
+            fs::set_permissions(&wal_copy, fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("copying {} for reading", wal_path.display()))?;
+        }
+        Ok((copy, wal_copy))
+    };
+    let (copy, wal_copy) = match copied(&dir) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&dir);
+            return Err(e);
+        }
+    };
+    let changed = stamp(path)? != Some(before_db) || stamp(&wal_path)? != before_wal;
+    if changed {
+        let _ = fs::remove_dir_all(&dir);
+        anyhow::bail!("the store changed while it was being read; try again");
+    }
+    Ok((dir, copy, wal_copy))
 }
 
 fn set_state(conn: &Connection, key: &str, value: &str) -> Result<()> {
