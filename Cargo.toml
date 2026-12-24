@@ -14,7 +14,7 @@ glob = "0.3"
 libc = "0.2"
 regex = "1"
 # "bundled" compiles SQLite (with FTS5) into the binary: no system dependency.
-rusqlite = { version = "0.44", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled", "hooks"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
