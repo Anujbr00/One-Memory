@@ -439,7 +439,7 @@ impl Redactor {
             let hits = Cell::new(0u64);
             let replaced = match regex.replace_all(&text, |found: &Captures| {
                 let made = replacement(rule, &text, found);
-                if made != found[0].as_str() {
+                if made.as_str() != &found[0] {
                     hits.set(hits.get() + 1);
                 }
                 made
@@ -806,11 +806,17 @@ mod tests {
     #[test]
     fn custom_patterns_are_bounded() {
         let many = vec!["x+".to_string(); MAX_CUSTOM_PATTERNS + 1];
-        let error = Redactor::new(&many).unwrap_err().to_string();
+        let error = Redactor::new(&many)
+            .err()
+            .expect("too many patterns")
+            .to_string();
         assert!(error.contains("at most"), "{error}");
 
         let long = vec!["x".repeat(MAX_PATTERN_CHARS + 1)];
-        let error = Redactor::new(&long).unwrap_err().to_string();
+        let error = Redactor::new(&long)
+            .err()
+            .expect("a too-long pattern")
+            .to_string();
         assert!(error.contains("too long"), "{error}");
 
         let at_limit = vec!["x".repeat(MAX_PATTERN_CHARS)];
