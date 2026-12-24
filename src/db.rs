@@ -4,6 +4,7 @@
 //! unredacted can be written by mistake.
 
 mod forget;
+mod read;
 #[cfg(test)]
 mod tests;
 
@@ -26,6 +27,7 @@ use crate::redact::{Redacted, Redactor, SafeId};
 use crate::time;
 
 pub use forget::{Forgotten, SessionInfo, with_subagents};
+pub use read::{MessageRow, SearchHit};
 
 /// Applied in order; `PRAGMA user_version` records how many have run.
 const MIGRATIONS: &[&str] = &[

@@ -366,3 +366,82 @@ fn a_stage_1_database_migrates() {
     assert_eq!(hits(&store.conn, "messages_fts", "older"), 1);
     assert_eq!(store.counts().unwrap().messages, 1);
 }
+
+#[test]
+fn search_finds_identifier_parts_and_hides_withheld() {
+    let (_dir, store) = store();
+    let conn = &store.conn;
+    conn.execute("UPDATE sessions SET policy_epoch = 'e1' WHERE id = 1", [])
+        .unwrap();
+    add_message(
+        conn,
+        0,
+        "user",
+        "text",
+        "call replace_rows then getHTTPResponse",
+    );
+
+    // Amended C10 at the store level: parts, exact tokens, and no stemming.
+    for query in ["replace", "rows", "replace_rows", "http", "get"] {
+        let hits = store.search("e1", query, 10).unwrap();
+        assert_eq!(hits.len(), 1, "{query}");
+        assert_eq!(hits[0].external_id, "x");
+        assert!(hits[0].excerpt.contains("replace_rows"), "{query}");
+    }
+    assert!(
+        store.search("e1", "row", 10).unwrap().is_empty(),
+        "no stemming"
+    );
+    assert_eq!(store.search("other-epoch", "replace", 10).unwrap().len(), 0);
+
+    // Quarantined: invisible to search, recent and read alike, but reported.
+    conn.execute(
+        "INSERT INTO quarantine (tool, session_external_id, category, detail, first_seen_at, last_seen_at)
+         VALUES ('claude-code', 'x', 'incomplete', 'broken', 1, 1)",
+        [],
+    )
+    .unwrap();
+    assert!(store.search("e1", "replace", 10).unwrap().is_empty());
+    assert!(store.recent("e1", 10).unwrap().is_empty());
+    assert!(
+        store
+            .session_messages("e1", "claude-code", "x", 10)
+            .unwrap()
+            .is_none()
+    );
+    let withheld = store.withheld("e1").unwrap();
+    assert_eq!(withheld.len(), 1);
+    assert_eq!(withheld[0].category, "incomplete");
+}
+
+#[test]
+fn read_returns_messages_in_order_and_recent_is_newest_first() {
+    let (_dir, store) = store();
+    let conn = &store.conn;
+    conn.execute_batch(
+        "UPDATE sessions SET policy_epoch = 'e1', started_at = 100 WHERE id = 1;
+         INSERT INTO sessions (id, tool, external_id, content_hash, ingested_at, policy_epoch, started_at)
+         VALUES (2, 'claude-code', 'y', 'h', 0, 'e1', 200);",
+    )
+    .unwrap();
+    add_message(conn, 0, "user", "text", "first");
+    add_message(conn, 1, "assistant", "text", "second");
+
+    let recent = store.recent("e1", 10).unwrap();
+    assert_eq!(recent.len(), 2);
+    assert_eq!(recent[0].external_id, "y");
+
+    let messages = store
+        .session_messages("e1", "claude-code", "x", 10)
+        .unwrap()
+        .unwrap();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].content, "first");
+    assert_eq!(messages[1].role, "assistant");
+    assert!(
+        store
+            .session_messages("e1", "claude-code", "nope", 10)
+            .unwrap()
+            .is_none()
+    );
+}
