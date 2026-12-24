@@ -226,7 +226,8 @@ impl Store {
         set_state(&self.conn, key, value.as_str())
     }
 
-    /// Adds one sync's redaction counts (by category) to the stored totals.
+    /// Adds one sync's redaction counts (by category) to the lifetime
+    /// totals. They only ever grow; `forget` does not decrement them.
     pub fn add_redactions(&self, counts: &[(&str, u64)]) -> Result<()> {
         if counts.is_empty() {
             return Ok(());
@@ -245,7 +246,8 @@ impl Store {
         set_state(&self.conn, "redactions", &Value::Object(totals).to_string())
     }
 
-    /// The stored redaction totals, busiest first; empty categories omitted.
+    /// The lifetime redaction totals, busiest first; empty categories
+    /// omitted.
     pub fn redaction_totals(&self) -> Result<Vec<(String, u64)>> {
         let mut totals: Vec<(String, u64)> = self
             .state("redactions")?

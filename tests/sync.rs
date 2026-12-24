@@ -733,12 +733,28 @@ fn status_reports_redaction_counts_by_category() {
     assert!(!home.data_contains(&token), "the token is not stored");
     // Two stored places held it: the message and the title derived from it.
     let status = home.ok(&["status"]);
-    assert!(status.contains("redacted  2 (token 2)"), "{status}");
+    assert!(
+        status.contains("redacted  2 lifetime (token 2)"),
+        "{status}"
+    );
 
     // An unchanged session is not re-read, so nothing is counted twice.
     home.ok(&["sync"]);
     let status = home.ok(&["status"]);
-    assert!(status.contains("redacted  2 (token 2)"), "{status}");
+    assert!(
+        status.contains("redacted  2 lifetime (token 2)"),
+        "{status}"
+    );
+
+    // The totals are lifetime counts of redactions performed, so
+    // forgetting the session does not bring them down.
+    home.ok(&["forget", "--yes", "88880001"]);
+    let status = home.ok(&["status"]);
+    assert!(status.contains("sessions  0"), "{status}");
+    assert!(
+        status.contains("redacted  2 lifetime (token 2)"),
+        "{status}"
+    );
 }
 
 #[test]

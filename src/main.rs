@@ -233,7 +233,7 @@ fn status(out: &mut impl Write, config_file: &Path, registry_file: &Path) -> Res
             .iter()
             .map(|(name, hits)| format!("{name} {hits}"))
             .collect();
-        writeln!(out, "redacted  {total} ({})", parts.join(", "))?;
+        writeln!(out, "redacted  {total} lifetime ({})", parts.join(", "))?;
     }
     if store.purge_pending()? {
         writeln!(
