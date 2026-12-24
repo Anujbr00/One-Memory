@@ -213,6 +213,12 @@ fn success(output: Output) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+fn write_registry(home: &Home, text: &str) {
+    let dir = home.path().join(".config/memoryd");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("registry.toml"), text).unwrap();
+}
+
 fn write_records(path: &Path, records: &[Value]) {
     let text: String = records.iter().map(|r| r.to_string() + "\n").collect();
     fs::write(path, text).unwrap();
@@ -1312,6 +1318,94 @@ fn sync_stops_below_the_free_space_floor() {
     // With the floor back to normal, the same sync loads it.
     home.ok(&["sync"]);
     assert_eq!(home.counts().sessions, 1);
+}
+
+#[test]
+fn a_symlinked_project_directory_is_not_read() {
+    let home = Home::new();
+    let app = home.project("app");
+    let folder: String = app
+        .to_string_lossy()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    // The transcript really lives elsewhere; only a symlink in the projects
+    // folder points at it.
+    let real_dir = home.path().join("elsewhere").join(&folder);
+    fs::create_dir_all(&real_dir).unwrap();
+    write_records(
+        &real_dir.join("aaaa1111.jsonl"),
+        &[user("u1", None, &app, "boundword work")],
+    );
+    let projects = home.path().join(".claude/projects");
+    fs::create_dir_all(&projects).unwrap();
+    std::os::unix::fs::symlink(&real_dir, projects.join(&folder)).unwrap();
+
+    home.ok(&["sync"]);
+    assert_eq!(home.counts().sessions, 0, "a symlinked root must not bind");
+    assert!(!home.data_contains("boundword"));
+
+    // The same directory, really there: now it binds and loads.
+    fs::remove_file(projects.join(&folder)).unwrap();
+    fs::rename(&real_dir, projects.join(&folder)).unwrap();
+    home.ok(&["sync"]);
+    assert_eq!(home.counts().sessions, 1);
+    assert!(home.data_contains("boundword"));
+}
+
+#[test]
+fn the_home_directory_is_not_a_source_root() {
+    let home = Home::new();
+    let app = home.project("app");
+    write_records(
+        &home.path().join("direct.jsonl"),
+        &[user("u1", None, &app, "homerootword work")],
+    );
+    write_registry(
+        &home,
+        r#"
+[[tool]]
+id = "direct-test"
+name = "Direct"
+format = "claude-jsonl"
+sessions = ["~/*.jsonl"]
+"#,
+    );
+    let out = home.ok(&["sync"]);
+    assert_eq!(
+        home.counts().sessions,
+        0,
+        "HOME itself is not a root: {out}"
+    );
+    assert!(out.contains("problems"), "{out}");
+}
+
+#[test]
+fn the_store_folder_is_not_a_source_root() {
+    let home = Home::new();
+    let app = home.project("app");
+    home.ok(&["init"]);
+    write_records(
+        &home.data().join("planted.jsonl"),
+        &[user("u1", None, &app, "storedword work")],
+    );
+    write_registry(
+        &home,
+        r#"
+[[tool]]
+id = "planted-test"
+name = "Planted"
+format = "claude-jsonl"
+sessions = ["~/.local/share/memoryd/*.jsonl"]
+"#,
+    );
+    let out = home.ok(&["sync"]);
+    assert_eq!(
+        home.counts().sessions,
+        0,
+        "the store folder must not be read as a source: {out}"
+    );
+    assert!(out.contains("problems"), "{out}");
 }
 
 #[test]
