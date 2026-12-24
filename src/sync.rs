@@ -25,6 +25,9 @@ use crate::time;
 
 /// Longer tool output keeps only this much at each end.
 const TOOL_OUTPUT_KEEP: usize = 4 * 1024;
+/// Stored-data ceiling per canonical body (plan limits): 256 KiB, cut
+/// after redaction so the cut cannot split a secret from its pattern.
+const MAX_STORED_BODY: usize = 256 * 1024;
 const TITLE_CHARS: usize = 120;
 /// Where `init` records the variables the source folders were found with.
 const SOURCE_ENV: &str = "source_env";
@@ -585,6 +588,16 @@ impl Loader<'_> {
     }
 }
 
+/// Cuts a redacted body to [`MAX_STORED_BODY`], keeping both ends and
+/// marking the cut. Sized so the marker fits inside the ceiling.
+fn cap_stored_body(content: Redacted) -> Redacted {
+    if content.as_str().len() <= MAX_STORED_BODY {
+        content
+    } else {
+        content.cut_middle(MAX_STORED_BODY / 2 - 32)
+    }
+}
+
 /// Redacts what an adapter reads and writes it to the store.
 struct Writer<'a> {
     session: SessionWriter<'a>,
@@ -650,6 +663,7 @@ impl Writer<'_> {
         if content.is_blank() {
             return Ok(());
         }
+        let content = cap_stored_body(content);
         let prompt = (block.role == Role::User && block.kind == Kind::Text)
             .then(|| content.clone());
         let tool_name = block
@@ -744,6 +758,7 @@ impl Sink for Writer<'_> {
             // Cut only after redaction, which has seen the whole text.
             content = content.cut_middle(TOOL_OUTPUT_KEEP);
         }
+        let content = cap_stored_body(content);
         let external_id = match &message.id {
             Some(id) => redactor.id(id),
             None => SafeId::local(message.position),
