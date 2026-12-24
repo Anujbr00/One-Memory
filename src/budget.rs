@@ -56,6 +56,12 @@ pub struct Budget {
     stop: Option<String>,
 }
 
+impl Default for Budget {
+    fn default() -> Budget {
+        Budget::new()
+    }
+}
+
 impl Budget {
     pub fn new() -> Budget {
         Budget::with_limits(
@@ -162,8 +168,8 @@ pub fn free_bytes(dir: &Path) -> Option<u64> {
         stat.f_frsize
     } else {
         stat.f_bsize
-    } as u64;
-    Some((stat.f_bavail as u64).saturating_mul(block))
+    };
+    Some(stat.f_bavail.saturating_mul(block))
 }
 
 /// Temporary bytes one session may make, charged as its sources are read.

@@ -377,16 +377,18 @@ fn a_stage_1_database_migrates() {
 #[test]
 fn search_finds_identifier_parts_and_hides_withheld() {
     let (_dir, mut store) = store();
-    let conn = &store.conn;
-    conn.execute("UPDATE sessions SET policy_epoch = 'e1' WHERE id = 1", [])
-        .unwrap();
-    add_message(
-        conn,
-        0,
-        "user",
-        "text",
-        "call replace_rows then getHTTPResponse",
-    );
+    {
+        let conn = &store.conn;
+        conn.execute("UPDATE sessions SET policy_epoch = 'e1' WHERE id = 1", [])
+            .unwrap();
+        add_message(
+            conn,
+            0,
+            "user",
+            "text",
+            "call replace_rows then getHTTPResponse",
+        );
+    }
 
     // Amended C10 at the store level: parts, exact tokens, and no stemming.
     for query in ["replace", "rows", "replace_rows", "http", "get"] {
@@ -406,12 +408,14 @@ fn search_finds_identifier_parts_and_hides_withheld() {
     );
 
     // Quarantined: invisible to search, recent and read alike, but reported.
-    conn.execute(
-        "INSERT INTO quarantine (tool, session_external_id, category, detail, first_seen_at, last_seen_at)
-         VALUES ('claude-code', 'x', 'incomplete', 'broken', 1, 1)",
-        [],
-    )
-    .unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO quarantine (tool, session_external_id, category, detail, first_seen_at, last_seen_at)
+             VALUES ('claude-code', 'x', 'incomplete', 'broken', 1, 1)",
+            [],
+        )
+        .unwrap();
     assert!(store.search("e1", "replace", 10).unwrap().0.is_empty());
     assert!(store.recent("e1", 10).unwrap().is_empty());
     assert!(
@@ -467,7 +471,7 @@ fn read_returns_messages_in_order_and_recent_is_newest_first() {
 
 #[test]
 fn search_deadline_aborts_a_long_query() {
-    let (_dir, store) = store();
+    let (_dir, mut store) = store();
     store.arm_deadline(std::time::Duration::ZERO).unwrap();
     let run = store.conn.execute_batch(
         "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 200000)
