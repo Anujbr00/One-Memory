@@ -236,8 +236,8 @@ fn open_stable(path: &Path) -> Result<(File, Stamp)> {
         .read(true)
         .custom_flags(OPEN_FLAGS)
         .open(path)
-        .with_context(context)?;
-    let meta = file.metadata().with_context(context)?;
+        .with_context(&context)?;
+    let meta = file.metadata().with_context(&context)?;
     let stamp = stamp_of(&meta);
     ensure!(
         meta.is_file() && stamp.nlink == 1,
@@ -260,7 +260,7 @@ fn check_stable(path: &Path, file: &File, before: &Stamp, bytes: u64) -> Result<
         after == *before && after.size == bytes,
         "source file changed while reading"
     );
-    let entry = fs::symlink_metadata(path).with_context(context)?;
+    let entry = fs::symlink_metadata(path).with_context(&context)?;
     ensure!(
         !entry.file_type().is_symlink(),
         "source file changed while reading"
@@ -279,7 +279,7 @@ fn drain_line(reader: &mut BufReader<File>, hasher: &mut Sha256, path: &Path) ->
     let context = || format!("reading {}", path.display());
     let mut total = 0u64;
     loop {
-        let chunk = reader.fill_buf().with_context(context)?;
+        let chunk = reader.fill_buf().with_context(&context)?;
         if chunk.is_empty() {
             return Ok(total);
         }
@@ -360,7 +360,7 @@ fn for_each_record(
         let read = (&mut reader)
             .take(MAX_RECORD + 1)
             .read_until(b'\n', &mut buffer)
-            .with_context(context)?;
+            .with_context(&context)?;
         if read == 0 {
             break;
         }
@@ -375,7 +375,8 @@ fn for_each_record(
         let complete = buffer.ends_with(b"\n");
         last_complete = complete;
         if !complete && buffer.len() as u64 > MAX_RECORD {
-            bytes += drain_line(&mut reader, &mut hasher, path)?;
+            let drained = drain_line(&mut reader, &mut hasher, path)?;
+            bytes += drained;
             ensure!(bytes <= MAX_FILE_BYTES, "source file limit: too large");
             skips.add(number);
             continue;
@@ -884,7 +885,7 @@ impl Reader<'_> {
         )
     }
 
-    fn attachment(&self, at: &At, record: &Value, sink: &mut dyn Sink) -> Result<()> {
+    fn attachment(&mut self, at: &At, record: &Value, sink: &mut dyn Sink) -> Result<()> {
         let attachment = &record["attachment"];
         // Other attachments are files, listings and instructions that Claude
         // Code adds itself. This one is a prompt typed while it was working.
