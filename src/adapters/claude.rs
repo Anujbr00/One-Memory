@@ -21,7 +21,10 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::{Action, Adapter, Content, FileTouch, Kind, Loaded, Message, Role, SessionRef, Sink};
+use super::{
+    Action, Adapter, Content, FileTouch, Kind, Listed, Loaded, Message, Role, SessionRef,
+    Sink, SkippedSource,
+};
 use crate::binding::{BoundDir, Stamp, stamp_of};
 use crate::budget::{MAX_TEMP_BYTES_PER_SESSION, TempBytes};
 use crate::time;
@@ -57,27 +60,61 @@ impl Adapter for ClaudeCode {
         1
     }
 
-    fn list(&self, files: &[PathBuf]) -> Result<Vec<SessionRef>> {
+    fn list(&self, files: &[PathBuf]) -> Result<Listed> {
         let mut sessions: BTreeMap<String, SessionRef> = BTreeMap::new();
-        // Each parent directory bound once; a directory that will not bind
-        // (symlinked component, the root, the home directory) loses its
-        // files, as a symlinked file always did.
+        let mut skipped: Vec<SkippedSource> = Vec::new();
+        // Each parent directory bound once. A directory that will not bind
+        // (a symlinked component — say a symlinked HOME — the root, the home
+        // directory) and a file that will not open each skip loudly: the
+        // reason and the session the path names go back to sync, which
+        // reports the problem and withholds any prior snapshot. Nothing is
+        // skipped silently (H1/M2). Only a file that is not a session at
+        // all (`identify` says so before any open) stays quiet.
         let mut dirs: HashMap<PathBuf, Option<BoundDir>> = HashMap::new();
+        let mut bind_errors: HashMap<PathBuf, String> = HashMap::new();
         for path in files {
-            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-                continue;
-            };
-            let bound = dirs
-                .entry(parent.to_path_buf())
-                .or_insert_with(|| BoundDir::bind(parent).ok());
-            let Some(bound) = bound.as_ref() else {
-                continue;
-            };
-            let Ok(stamp) = bound.entry_stamp(name) else {
-                continue;
-            };
             let Some((id, parent_id)) = identify(path) else {
                 continue;
+            };
+            let skip = |reason: String| SkippedSource {
+                path: path.clone(),
+                reason,
+                external_id: Some(id.clone()),
+                parent_external_id: parent_id.clone(),
+            };
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                skipped.push(skip(format!("{} has no directory or file name", path.display())));
+                continue;
+            };
+            let bound = match dirs.get(parent) {
+                Some(Some(bound)) => Some(bound),
+                Some(None) => None,
+                None => match BoundDir::bind(parent) {
+                    Ok(bound) => {
+                        dirs.insert(parent.to_path_buf(), Some(bound));
+                        dirs.get(parent).and_then(Option::as_ref)
+                    }
+                    Err(error) => {
+                        bind_errors.insert(parent.to_path_buf(), format!("{error:#}"));
+                        dirs.insert(parent.to_path_buf(), None);
+                        None
+                    }
+                },
+            };
+            let Some(bound) = bound else {
+                let reason = bind_errors
+                    .get(parent)
+                    .cloned()
+                    .unwrap_or_else(|| "source directory could not be bound".to_string());
+                skipped.push(skip(reason));
+                continue;
+            };
+            let stamp = match bound.entry_stamp(name) {
+                Ok(stamp) => stamp,
+                Err(error) => {
+                    skipped.push(skip(format!("{error:#}")));
+                    continue;
+                }
             };
             let session = sessions.entry(id.clone()).or_insert_with(|| SessionRef {
                 external_id: id,
@@ -99,7 +136,10 @@ impl Adapter for ClaudeCode {
                 stamp.ctime_nsec
             )?;
         }
-        Ok(sessions.into_values().collect())
+        Ok(Listed {
+            sessions: sessions.into_values().collect(),
+            skipped,
+        })
     }
 
     fn load(&self, session: &SessionRef, sink: &mut dyn Sink, deadline: Instant) -> Result<Loaded> {
@@ -968,7 +1008,7 @@ mod tests {
         let path = dir.path().join("s1.jsonl");
         let text: String = records.iter().map(|r| r.to_string() + "\n").collect();
         fs::write(&path, text).unwrap();
-        let sessions = ClaudeCode.list(&[path]).unwrap();
+        let sessions = ClaudeCode.list(&[path]).unwrap().sessions;
         let mut sink = Collect::default();
         let loaded = ClaudeCode
             .load(
@@ -1164,7 +1204,7 @@ mod tests {
         let huge = "x".repeat(MAX_RECORD as usize);
         let good = user("u1", None, json!("kept"));
         fs::write(&path, format!("{{\"a\": \"{huge}\"}}\n{good}\n")).unwrap();
-        let sessions = ClaudeCode.list(&[path]).unwrap();
+        let sessions = ClaudeCode.list(&[path]).unwrap().sessions;
         let mut sink = Collect::default();
         let loaded = ClaudeCode
             .load(
@@ -1197,7 +1237,7 @@ mod tests {
         let path = dir.path().join("s1.jsonl");
         let good = user("u1", None, json!("kept")).to_string();
         fs::write(&path, format!("{good}\n{{broken\n\n{{\"type\": \"us")).unwrap();
-        let sessions = ClaudeCode.list(&[path]).unwrap();
+        let sessions = ClaudeCode.list(&[path]).unwrap().sessions;
         let mut sink = Collect::default();
         // The unterminated tail may still be being written: nothing is
         // published from it, the whole load is deferred.
@@ -1217,7 +1257,7 @@ mod tests {
         let path = dir.path().join("s1.jsonl");
         let good = user("u1", None, json!("kept")).to_string();
         fs::write(&path, format!("{good}\n{{broken\n")).unwrap();
-        let sessions = ClaudeCode.list(&[path]).unwrap();
+        let sessions = ClaudeCode.list(&[path]).unwrap().sessions;
         let mut sink = Collect::default();
         let loaded = ClaudeCode
             .load(
@@ -1238,8 +1278,13 @@ mod tests {
         fs::write(&path, "{}\n").unwrap();
         let link = dir.path().join("s2.jsonl");
         std::os::unix::fs::symlink(&path, &link).unwrap();
-        let sessions = ClaudeCode.list(std::slice::from_ref(&link)).unwrap();
+        let listed = ClaudeCode.list(std::slice::from_ref(&link)).unwrap();
+        let sessions = listed.sessions;
         assert!(sessions.is_empty(), "a link is not a source: {sessions:?}");
+        // Skipped, but loudly: the session it names, with the reason (H1/M2).
+        assert_eq!(listed.skipped.len(), 1, "{listed:?}");
+        assert_eq!(listed.skipped[0].external_id.as_deref(), Some("s2"));
+        assert!(!listed.skipped[0].reason.is_empty());
         assert!(open_stable(&link).is_err());
     }
 
@@ -1250,7 +1295,7 @@ mod tests {
         let good = user("u1", None, json!("kept")).to_string();
         let huge = "x".repeat((MAX_RECORD + 1024) as usize);
         fs::write(&path, format!("{huge}\n{good}\n")).unwrap();
-        let sessions = ClaudeCode.list(&[path]).unwrap();
+        let sessions = ClaudeCode.list(&[path]).unwrap().sessions;
         let mut sink = Collect::default();
         let loaded = ClaudeCode
             .load(
