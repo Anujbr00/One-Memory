@@ -341,16 +341,19 @@ impl Loader<'_> {
                 let detail = format!("{e:#}");
                 let cwd = writer.cwd.clone();
                 drop(writer);
+                let category = category_for(&detail);
                 self.withhold_session(
                     store,
                     tool,
                     session,
-                    category_for(&detail),
+                    category,
                     &self.redactor.text(&detail),
                     cwd.as_deref(),
                     None,
                 )?;
-                return Err(e);
+                // Withheld, not failed: the prior snapshot is kept and this
+                // same input is retried next sync (C17).
+                return Ok(Outcome::Withheld { skipped: 0 });
             }
         };
         if loaded.skipped > 0 {
