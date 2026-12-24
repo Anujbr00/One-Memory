@@ -1023,7 +1023,11 @@ fn mcp_caps_paging_and_notices() {
     let tiny = payload(9);
     assert!(bytes(9) <= 512, "{}", bytes(9));
     assert_eq!(tiny["truncated"], true);
-    assert_eq!(tiny["sessions"].as_array().unwrap().len(), 1, "one fits: {tiny}");
+    assert_eq!(
+        tiny["sessions"].as_array().unwrap().len(),
+        1,
+        "one fits: {tiny}"
+    );
 }
 
 #[test]
