@@ -22,6 +22,11 @@ pub struct SearchHit {
     pub excerpt: String,
 }
 
+/// A `read` page is never materialized whole: rows stop accumulating past
+/// this many content bytes (a single oversized row may exceed it alone;
+/// the caller's byte cap then shrinks it for output) (M5).
+const MAX_PAGE_BYTES: usize = 256 * 1024;
+
 /// One stored message, in session order.
 pub struct MessageRow {
     pub seq: i64,
@@ -170,7 +175,7 @@ impl Store {
         epoch: &str,
         tool: &str,
         external_id: &str,
-        offset: usize,
+        offset: u64,
         limit: usize,
     ) -> Result<Option<(Vec<MessageRow>, usize)>> {
         self.arm_deadline(crate::budget::SEARCH_DEADLINE)?;
@@ -205,21 +210,34 @@ impl Store {
             "SELECT seq, role, kind, tool_name, content, created_at, source_line, source_block
              FROM messages WHERE session_id = ?1 ORDER BY seq LIMIT ?2 OFFSET ?3",
         )?;
-        let rows = statement
-            .query_map(params![session_id, limit as i64, offset as i64], |row| {
-                Ok(MessageRow {
-                    seq: row.get(0)?,
-                    role: row.get(1)?,
-                    kind: row.get(2)?,
-                    tool_name: row.get(3)?,
-                    content: row.get(4)?,
-                    created_at: row.get(5)?,
-                    source_line: row.get(6)?,
-                    source_block: row.get(7)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Some((rows, total.max(0) as usize)))
+        // `offset` is caller-controlled u64: clamp into i64 for SQLite
+        // instead of wrapping negative (which SQLite reads as offset 0) (L1).
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut rows = statement.query_map(params![session_id, limit, offset], |row| {
+            Ok(MessageRow {
+                seq: row.get(0)?,
+                role: row.get(1)?,
+                kind: row.get(2)?,
+                tool_name: row.get(3)?,
+                content: row.get(4)?,
+                created_at: row.get(5)?,
+                source_line: row.get(6)?,
+                source_block: row.get(7)?,
+            })
+        })?;
+        let mut page: Vec<MessageRow> = Vec::new();
+        let mut bytes = 0usize;
+        for row in rows.by_ref() {
+            let row = row?;
+            bytes += row.content.len();
+            page.push(row);
+            if bytes >= MAX_PAGE_BYTES {
+                break;
+            }
+        }
+        drop(rows);
+        Ok(Some((page, total.max(0) as usize)))
     }
 }
 
