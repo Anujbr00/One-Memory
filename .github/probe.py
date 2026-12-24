@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Temporary CI probe: run a command, re-emit failure lines as annotations."""
+"""Temporary CI probe: run a command, re-emit failure lines as one annotation."""
 import subprocess
 import sys
 
 
 def esc(text):
-    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")[:400]
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
 def main():
@@ -31,15 +31,17 @@ def main():
             mark_next -= 1
         elif any(k in line for k in keywords):
             chosen.append(line)
-            mark_next = 4
+            mark_next = 6
         elif line.strip() == "failures:":
             chosen.append(line)
             mark_next = 20
     if not chosen:
         chosen = lines[-40:]
-    for line in chosen[:150]:
-        print(f"::error::{esc(line)}")
-    print(f"::notice::probe: {len(lines)} output lines, {len(chosen)} shown, exit {proc.returncode}")
+    body = "\n".join(chosen[:200])
+    if len(body) > 7000:
+        body = body[-7000:]
+    print(f"::error::probe exit {proc.returncode} ({len(lines)} lines, {len(chosen)} shown):")
+    print(f"::error::{esc(body)}")
     return proc.returncode
 
 
