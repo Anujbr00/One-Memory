@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::{Args, Parser, Subcommand};
 
 use memoryd::config::{self, Config};
-use memoryd::db::{self, SessionInfo, Store, policy_epoch};
+use memoryd::db::{self, SearchOptions, SessionInfo, Store, policy_epoch};
 use memoryd::lock::{self, Lock};
 use memoryd::paths::{self, process_env};
 use memoryd::redact::Redactor;
@@ -57,6 +57,12 @@ struct SearchArgs {
     /// Most matches to print
     #[arg(long, default_value_t = 20, value_name = "N")]
     limit: usize,
+    /// Include messages the user rewound past (kept, but hidden by default)
+    #[arg(long)]
+    include_undone: bool,
+    /// Include tool calls and tool results (hidden by default)
+    #[arg(long)]
+    include_tools: bool,
 }
 
 #[derive(Args)]
@@ -384,7 +390,11 @@ fn search(out: &mut impl Write, config_file: &Path, args: &SearchArgs) -> Result
     let redactor = Redactor::new(&config.privacy.redact_patterns)?;
     let epoch = policy_epoch(redactor.version(), config.privacy.store_tool_output);
     let query = args.query.join(" ");
-    let (hits, _total) = store.search(&epoch, &query, args.limit.clamp(1, 100))?;
+    let options = SearchOptions {
+        include_undone: args.include_undone,
+        include_tools: args.include_tools,
+    };
+    let (hits, _total) = store.search(&epoch, &query, args.limit.clamp(1, 100), options)?;
     if hits.is_empty() {
         writeln!(
             out,
