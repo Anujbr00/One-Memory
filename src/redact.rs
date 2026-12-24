@@ -388,6 +388,46 @@ impl Redactor {
     }
 
     pub fn text(&self, input: &str) -> Redacted {
+        // Iterative matching: a replacement can join prefix and suffix into
+        // something a later rule must see, so run passes until the text
+        // stops changing (bounded; replacements only ever insert the mark).
+        let mut text = input.to_string();
+        for _ in 0..4 {
+            let once = self.once(&text);
+            if once == text {
+                break;
+            }
+            text = once;
+        }
+        Redacted(text)
+    }
+
+    /// The final scan of an assembled string, at an output boundary.
+    ///
+    /// Ingest redacts each piece it stores; strings built afterwards — a
+    /// search excerpt, an MCP payload, a formatted error — get this last
+    /// pass over the whole assembled text, so a secret split across pieces
+    /// at ingest, or left by older rules in a stored row, still goes.
+    pub fn final_scan(&self, input: &str) -> Redacted {
+        self.text(input)
+    }
+
+    /// [`Self::final_scan`] for every string in a JSON value, keys included.
+    pub fn scan_json(&self, value: &Value) -> Value {
+        match value {
+            Value::String(text) => Value::String(self.final_scan(text).0),
+            Value::Array(items) => Value::Array(items.iter().map(|v| self.scan_json(v)).collect()),
+            Value::Object(fields) => Value::Object(
+                fields
+                    .iter()
+                    .map(|(name, v)| (self.final_scan(name).0, self.scan_json(v)))
+                    .collect(),
+            ),
+            other => other.clone(),
+        }
+    }
+
+    fn once(&self, input: &str) -> String {
         let mut text = self.builtin(input);
         for regex in &self.custom {
             let hits = Cell::new(0u64);
@@ -403,7 +443,7 @@ impl Redactor {
                 self.custom_hits.set(self.custom_hits.get() + hits.get());
             }
         }
-        Redacted(text)
+        text
     }
 
     /// How much each kind of rule has hidden in this process, by category.
@@ -766,6 +806,29 @@ mod tests {
             assert!(r.id(odd).as_str().starts_with("h-"), "{odd}");
         }
         assert!(!SafeId::local((0, 3, 1)).is_global());
+    }
+
+    #[test]
+    fn final_scan_catches_secrets_assembled_from_pieces() {
+        // Neither piece matches alone; the assembled string does.
+        let secret = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
+        let (head, tail) = secret.split_at(secret.len() / 2);
+        let r = redactor();
+        assert_eq!(r.final_scan(head).as_str(), head);
+        assert_eq!(r.final_scan(tail).as_str(), tail);
+        let joined = r.final_scan(&format!("use {head}{tail} now"));
+        assert!(!joined.as_str().contains(&secret), "{joined:?}");
+        assert!(joined.as_str().contains(MARK), "{joined:?}");
+    }
+
+    #[test]
+    fn scan_json_scrubs_values_and_keys() {
+        let secret = format!("sk-ant-api03-{}", "Ab1Cd2Ef3G".repeat(4));
+        let value = json!({ secret.clone(): ["plain", format!("x {secret} y")] });
+        let out = redactor().scan_json(&value);
+        let text = out.to_string();
+        assert!(!text.contains(&secret), "{text}");
+        assert!(text.contains("plain"));
     }
 
     #[test]
