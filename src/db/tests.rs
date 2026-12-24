@@ -281,10 +281,35 @@ fn readonly_open_writes_nothing_and_refuses_writes() {
         "query_only refuses writes"
     );
     drop(store);
-    assert_eq!(
-        snapshot(),
-        before,
-        "read-only open left the files untouched"
+    let after = snapshot();
+    let mut problems = Vec::new();
+    for (path, (bytes, mtime)) in &after {
+        match before.get(path) {
+            None => problems.push(format!("created {}", path.display())),
+            Some((before_bytes, before_mtime)) => {
+                if before_bytes != bytes {
+                    problems.push(format!(
+                        "bytes changed {} ({} -> {} bytes)",
+                        path.display(),
+                        before_bytes.len(),
+                        bytes.len()
+                    ));
+                }
+                if before_mtime != mtime {
+                    problems.push(format!("mtime changed {}", path.display()));
+                }
+            }
+        }
+    }
+    for path in before.keys() {
+        if !after.contains_key(path) {
+            problems.push(format!("removed {}", path.display()));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "read-only open: {}",
+        problems.join("; ")
     );
 }
 
