@@ -5,8 +5,10 @@ Goal: prove build → test → init → sync → search → forget → second sy
 temporary HOME. Your real `~/.claude` is only read (`cp`), and every
 `memoryd` run below goes through a wrapper that starts from an almost
 empty environment, so your real memoryd config and store are never read
-or written. Run this in a dedicated terminal window. Bash/zsh, Linux or
-macOS.
+or written. Run this in a dedicated terminal window, in bash or zsh, on
+Linux or macOS. **Fish users: run `bash` first** and use that shell for
+every command below — the steps use bash syntax (`$VAR`, `run_md() { …; }`,
+`unset -f`) that fish does not understand.
 
 Why the wrapper: `HOME` alone is not enough isolation. memoryd also
 honours `MEMORYD_CONFIG`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME` for its
@@ -35,10 +37,10 @@ itself is reached through a symlink, use its real path (the output of
 git clone https://github.com/Anujbr00/One-Memory.git && cd One-Memory && git checkout rust-v1.8
 ```
 
-Does: clones the repo and checks out the branch PR #4 merged into.
-Expected: clean tree, no output beyond clone/checkout notices. (Until
-the review-fix branch merges into `rust-v1.8`, check out
-`arena/6cabd9ae-one-memory` instead to test those fixes.)
+Does: clones the repo and checks out `rust-v1.8`, which includes the
+review fixes (system rows hidden from search by default, lifetime
+redaction totals in `status`, labelled titles in `forget`).
+Expected: clean tree, no output beyond clone/checkout notices.
 
 ```bash
 cargo --version
@@ -135,14 +137,19 @@ Does: shows what the throwaway store now holds. Expected: `sessions`
 matching the sync, `projects  1` for a git project, a `synced`
 timestamp, and no
 `problems`/`withheld`/`purge pending` lines (or exactly the ones sync
-reported).
+reported). If a `redacted N lifetime (...)` line appears, N is a lifetime
+total of redactions performed — it does not go down when sessions are
+later forgotten.
 
 ## 5. Search
 
 Pick a distinctive word from your own or the assistant's text in that
 project. Words that appear only in tool results won't match — tool
-output is not stored by default, and search hides tool rows and
-rewound (undone) messages unless asked (M6 fixes):
+output is not stored by default, and search hides tool rows, rewound
+(undone) messages and system rows (task notifications, compact
+summaries) unless asked (`--include-tools` / `--include-undone` /
+`--include-system`), so by default only your and the assistant's own
+messages match:
 
 ```bash
 run_md search <word>
@@ -162,6 +169,7 @@ run_md forget --yes "<session-id>"
 
 Does: deletes that session (and its subagents) from the throwaway
 store and purges its bytes. Expected: a `Sessions to delete:` preview
+(preview lines end with `title: <session title> (N messages)`)
 followed by `Deleted 1 session (…)`. A note that copies remain is
 possible if a fork holds copies of its messages (expected, not an
 error). There should be **no** `purge pending` line — that only appears
@@ -237,6 +245,7 @@ CLAUDE_CONFIG_DIR=…`) inside the throwaway.
 - **`purge pending` appears:** a reader was still open; close it and
   run `sync` once more — `status` shows it until the purge completes.
 - **Nothing found in search:** try a word from your own prompts (tool
-  results aren't stored by default, and tool/rewound rows are hidden
-  unless you pass `--include-tools` / `--include-undone`), and remember
+  results aren't stored by default, and tool/rewound/system rows are
+  hidden unless you pass `--include-tools` / `--include-undone` /
+  `--include-system`), and remember
   there is no stemming (`decide` won't match `decided`).
