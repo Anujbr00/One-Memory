@@ -1131,7 +1131,11 @@ fn mcp_read_handles_huge_offsets_and_oversized_lines() {
             "offset {offset}: {page}"
         );
         assert_eq!(page["total"], 2, "offset {offset}: {page}");
-        assert_eq!(page["offset"].as_u64(), Some(offset), "offset {offset}: {page}");
+        assert_eq!(
+            page["offset"].as_u64(),
+            Some(offset),
+            "offset {offset}: {page}"
+        );
         assert_ne!(page["truncated"], true, "offset {offset}: {page}");
     }
 
@@ -1542,14 +1546,20 @@ fn a_symlinked_home_is_reported_not_silently_skipped() {
     let status = success(status);
     assert!(status.contains("problems"), "{status}");
     assert!(status.contains("aaaa1111.jsonl"), "{status}");
-    assert!(status.contains("binding"), "the reason names the bind: {status}");
+    assert!(
+        status.contains("binding"),
+        "the reason names the bind: {status}"
+    );
     assert!(status.contains("withheld  1 session"), "{status}");
 
     // With the real HOME the same sync loads the session.
     let out = home.ok(&["sync"]);
     assert!(out.contains("loaded    1 session"), "{out}");
     assert!(home.data_contains("linkhomeword"));
-    assert!(!home.ok(&["status"]).contains("withheld"), "withheld cleared");
+    assert!(
+        !home.ok(&["status"]).contains("withheld"),
+        "withheld cleared"
+    );
 }
 
 #[test]
@@ -1692,23 +1702,33 @@ fn search_hides_rewound_and_tool_messages_by_default() {
         ],
     );
     home.ok(&["sync"]);
-    assert_eq!(home.query("SELECT count(*) FROM messages WHERE undone = 1"), 1);
+    assert_eq!(
+        home.query("SELECT count(*) FROM messages WHERE undone = 1"),
+        1
+    );
 
     for word in ["rewoundword", "toolcallword", "toolresultword"] {
         let out = home.ok(&["search", word]);
-        assert!(out.contains("no matches"), "{word} hidden by default: {out}");
+        assert!(
+            out.contains("no matches"),
+            "{word} hidden by default: {out}"
+        );
     }
     assert!(
-        home.ok(&["search", "--include-undone", "rewoundword"]).contains("abab1212")
+        home.ok(&["search", "--include-undone", "rewoundword"])
+            .contains("abab1212")
     );
     assert!(
-        home.ok(&["search", "--include-tools", "toolcallword"]).contains("abab1212")
+        home.ok(&["search", "--include-tools", "toolcallword"])
+            .contains("abab1212")
     );
     assert!(
-        home.ok(&["search", "--include-tools", "toolresultword"]).contains("abab1212")
+        home.ok(&["search", "--include-tools", "toolresultword"])
+            .contains("abab1212")
     );
     assert!(
-        home.ok(&["search", "--include-tools", "rewoundword"]).contains("no matches"),
+        home.ok(&["search", "--include-tools", "rewoundword"])
+            .contains("no matches"),
         "tools alone do not surface rewound text"
     );
 
@@ -1721,22 +1741,19 @@ fn search_hides_rewound_and_tool_messages_by_default() {
     };
     let hidden = search(2, json!({"query": "rewoundword"}));
     assert!(
-        payload_of(&hidden)["results"].as_array().unwrap().is_empty(),
+        payload_of(&hidden)["results"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
         "{hidden}"
     );
-    let shown = search(
-        3,
-        json!({"query": "rewoundword", "include_undone": true}),
-    );
+    let shown = search(3, json!({"query": "rewoundword", "include_undone": true}));
     assert_eq!(
         payload_of(&shown)["results"].as_array().unwrap().len(),
         1,
         "{shown}"
     );
-    let tools = search(
-        4,
-        json!({"query": "toolresultword", "include_tools": true}),
-    );
+    let tools = search(4, json!({"query": "toolresultword", "include_tools": true}));
     assert_eq!(
         payload_of(&tools)["results"].as_array().unwrap().len(),
         1,

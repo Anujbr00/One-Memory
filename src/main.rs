@@ -693,7 +693,11 @@ fn show(
     redactor: &Redactor,
 ) -> Result<()> {
     for session in all.iter().filter(|s| rows.contains(&s.row)) {
-        writeln!(out, "  {}", redactor.final_scan(&describe(session)).as_str())?;
+        writeln!(
+            out,
+            "  {}",
+            redactor.final_scan(&describe(session)).as_str()
+        )?;
     }
     Ok(())
 }

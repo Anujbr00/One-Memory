@@ -92,9 +92,8 @@ impl Store {
             message_visible.push_str(" AND m.undone = 0");
         }
         if !options.include_tools {
-            message_visible.push_str(
-                " AND m.kind NOT IN ('tool_result', 'tool_call') AND m.role <> 'tool'",
-            );
+            message_visible
+                .push_str(" AND m.kind NOT IN ('tool_result', 'tool_call') AND m.role <> 'tool'");
         }
         let total: i64 = self.conn.query_row(
             &format!(

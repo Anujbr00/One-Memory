@@ -22,8 +22,8 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::{
-    Action, Adapter, Content, FileTouch, Kind, Listed, Loaded, Message, Role, SessionRef,
-    Sink, SkippedSource,
+    Action, Adapter, Content, FileTouch, Kind, Listed, Loaded, Message, Role, SessionRef, Sink,
+    SkippedSource,
 };
 use crate::binding::{BoundDir, Stamp, stamp_of};
 use crate::budget::{MAX_TEMP_BYTES_PER_SESSION, TempBytes};
@@ -83,7 +83,10 @@ impl Adapter for ClaudeCode {
                 parent_external_id: parent_id.clone(),
             };
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-                skipped.push(skip(format!("{} has no directory or file name", path.display())));
+                skipped.push(skip(format!(
+                    "{} has no directory or file name",
+                    path.display()
+                )));
                 continue;
             };
             let bound = match dirs.get(parent) {
