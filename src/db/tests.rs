@@ -237,6 +237,54 @@ fn generation_moves_on_committed_loads_and_withheld_reports_why() {
 }
 
 #[test]
+fn readonly_open_writes_nothing_and_refuses_writes() {
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("memory.db");
+    {
+        let store = Store::open(&path).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO sessions (id, tool, external_id, content_hash, ingested_at)
+                 VALUES (1, 'claude-code', 'x', 'h', 0)",
+                [],
+            )
+            .unwrap();
+        add_message(&store.conn, 0, "user", "text", "kept");
+    }
+    let snapshot = || {
+        let mut found = BTreeMap::new();
+        for entry in std::fs::read_dir(dir.path()).unwrap() {
+            let path = entry.unwrap().path();
+            found.insert(
+                path.clone(),
+                (
+                    std::fs::read(&path).unwrap(),
+                    std::fs::metadata(&path).unwrap().modified().unwrap(),
+                ),
+            );
+        }
+        found
+    };
+    let before = snapshot();
+
+    let store = Store::open_readonly(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.counts().unwrap().messages, 1);
+    assert!(
+        store
+            .conn
+            .execute("INSERT INTO state (key, value) VALUES ('x', 'y')", [])
+            .is_err(),
+        "query_only refuses writes"
+    );
+    drop(store);
+    assert_eq!(snapshot(), before, "read-only open left the files untouched");
+}
+
+#[test]
 fn sessions_outlive_their_source_files() {
     let (_dir, store) = store();
     add_message(&store.conn, 0, "user", "text", "kept");
