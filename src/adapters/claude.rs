@@ -638,6 +638,9 @@ fn strip_reminders(mut text: &str) -> &str {
 }
 
 /// The text of a string or of a list of content blocks; images are left out.
+/// Blocks are joined with no separator: they are one content value, and a
+/// separator would split a secret that straddles two blocks where no
+/// redaction rule could see it whole (M3).
 fn block_text(content: &Value) -> String {
     match content {
         Value::String(text) => text.clone(),
@@ -646,7 +649,7 @@ fn block_text(content: &Value) -> String {
             .filter(|block| block["type"] == "text")
             .filter_map(|block| block["text"].as_str())
             .collect::<Vec<_>>()
-            .join("\n"),
+            .join(""),
         _ => String::new(),
     }
 }
@@ -1306,6 +1309,19 @@ mod tests {
             .unwrap();
         assert_eq!(sink.messages.len(), 1, "the next line is still read");
         assert_eq!(loaded.skipped, 1);
+    }
+
+    #[test]
+    fn block_text_joins_blocks_without_a_separator() {
+        // One content value split across blocks stays one string, so a
+        // secret straddling the boundary is whole when redaction sees it.
+        let content = json!([
+            {"type": "text", "text": "ghp_part1"},
+            {"type": "image", "source": {"data": "AAAA"}},
+            {"type": "text", "text": "part2"},
+        ]);
+        assert_eq!(block_text(&content), "ghp_part1part2");
+        assert_eq!(block_text(&json!("plain")), "plain");
     }
 
     #[test]
