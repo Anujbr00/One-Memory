@@ -10,3 +10,6 @@
 # Regular expressions for secrets of your own. Common API keys, tokens, private
 # keys and passwords are removed without any.
 # redact_patterns = ['ACME-[0-9]{6}']
+# Store tool result bodies, redacted and cut to the first/last 4 KB.
+# Off by default: they are bulky and the likeliest place for planted instructions.
+# store_tool_output = false

@@ -405,6 +405,8 @@ fn planted_secrets_reach_no_file() {
         )],
     );
 
+    // This test is about the cut applied to stored tool output, so opt in.
+    home.config("[privacy]\nstore_tool_output = true\n");
     home.ok(&["init"]);
     let out = home.ok(&["sync"]);
     assert!(out.contains("loaded    2 sessions"), "{out}");
@@ -416,6 +418,32 @@ fn planted_secrets_reach_no_file() {
     assert!(home.data_contains("[redacted]"));
     assert!(home.data_contains("bytes cut"));
     assert_eq!(home.query("SELECT count(*) FROM messages"), 9);
+}
+
+#[test]
+fn tool_output_bodies_are_not_stored_by_default() {
+    let home = Home::new();
+    let app = home.project("app");
+    home.session(
+        &app,
+        "77770001",
+        &[
+            user("u1", None, &app, "run it"),
+            tool_call("a1", "u1", &app, "Bash", json!({"command": "make"})),
+            tool_result("r1", "a1", &app, "oarlockresultmarker output"),
+        ],
+    );
+    let out = home.ok(&["sync"]);
+    assert!(out.contains("loaded    1 session (2 messages)"), "{out}");
+    assert_eq!(
+        home.query("SELECT count(*) FROM messages WHERE kind = 'tool_result'"),
+        0
+    );
+    assert_eq!(
+        home.query("SELECT count(*) FROM messages WHERE kind = 'tool_call'"),
+        1
+    );
+    assert!(!home.data_contains("oarlockresultmarker"));
 }
 
 #[test]
@@ -756,6 +784,8 @@ fn a_large_transcript_is_streamed() {
     file.flush().unwrap();
     drop(file);
     assert!(fs::metadata(&path).unwrap().len() > 200 * 1024 * 1024);
+    // Opting in keeps this a test of streaming stored output, cut on the way.
+    home.config("[privacy]\nstore_tool_output = true\n");
 
     // 160 MB of address space: less than the file, so it can't be held whole.
     let out = Command::new("/bin/sh")
