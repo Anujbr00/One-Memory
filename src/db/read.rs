@@ -38,7 +38,7 @@ impl Store {
     /// Bounds the next queries on this connection to `budget` (5 s for
     /// search/read, plan limits): a progress handler aborts a query that
     /// runs past it, so a huge store cannot hang a reader.
-    pub(crate) fn arm_deadline(&self, budget: Duration) -> Result<()> {
+    pub(crate) fn arm_deadline(&mut self, budget: Duration) -> Result<()> {
         let started = Instant::now();
         self.conn
             .progress_handler(1024, Some(move || started.elapsed() < budget))?;
@@ -50,7 +50,7 @@ impl Store {
     /// body matches rank above parts-only ones. Withheld sessions — the
     /// complement of [`Store::withheld`]'s set — never appear.
     pub fn search(
-        &self,
+        &mut self,
         epoch: &str,
         query: &str,
         limit: usize,
@@ -124,7 +124,7 @@ impl Store {
     }
 
     /// Visible sessions, newest first: `sessions()` minus the withheld set.
-    pub fn recent(&self, epoch: &str, limit: usize) -> Result<Vec<SessionInfo>> {
+    pub fn recent(&mut self, epoch: &str, limit: usize) -> Result<Vec<SessionInfo>> {
         self.arm_deadline(crate::budget::SEARCH_DEADLINE)?;
         let hidden: HashSet<(String, String)> = self
             .withheld(epoch)?
@@ -145,7 +145,7 @@ impl Store {
     /// not exist or is withheld; callers tell which from the withheld list
     /// they report alongside.
     pub fn session_messages(
-        &self,
+        &mut self,
         epoch: &str,
         tool: &str,
         external_id: &str,

@@ -376,7 +376,7 @@ fn a_stage_1_database_migrates() {
 
 #[test]
 fn search_finds_identifier_parts_and_hides_withheld() {
-    let (_dir, store) = store();
+    let (_dir, mut store) = store();
     let conn = &store.conn;
     conn.execute("UPDATE sessions SET policy_epoch = 'e1' WHERE id = 1", [])
         .unwrap();
@@ -427,7 +427,7 @@ fn search_finds_identifier_parts_and_hides_withheld() {
 
 #[test]
 fn read_returns_messages_in_order_and_recent_is_newest_first() {
-    let (_dir, store) = store();
+    let (_dir, mut store) = store();
     let conn = &store.conn;
     conn.execute_batch(
         "UPDATE sessions SET policy_epoch = 'e1', started_at = 100 WHERE id = 1;

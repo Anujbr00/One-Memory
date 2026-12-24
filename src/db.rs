@@ -378,7 +378,7 @@ impl Store {
     /// sessions, incomplete/blocked ones, and policy mismatches — including
     /// mismatches whose source is gone. This is the one list `status` reports
     /// and the later search/MCP must report (C17, as amended).
-    pub fn withheld(&self, epoch: &str) -> Result<Vec<WithheldSession>> {
+    pub fn withheld(&mut self, epoch: &str) -> Result<Vec<WithheldSession>> {
         if self.schema_version()? < 3 {
             return Ok(Vec::new());
         }
