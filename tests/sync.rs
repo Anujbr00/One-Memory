@@ -4,10 +4,10 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -1028,6 +1028,198 @@ fn mcp_caps_paging_and_notices() {
         1,
         "one fits: {tiny}"
     );
+}
+
+/// A `serve` process driven line by line, so tests can interleave other
+/// processes between its calls.
+struct Serve {
+    child: Child,
+    input: Option<ChildStdin>,
+    output: BufReader<ChildStdout>,
+}
+
+impl Serve {
+    fn spawn(home: &Home) -> Serve {
+        let mut child = home
+            .command(&["serve"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take();
+        let output = BufReader::new(child.stdout.take().unwrap());
+        Serve {
+            child,
+            input,
+            output,
+        }
+    }
+
+    /// Sends one request (with an id) and returns its response.
+    fn call(&mut self, request: Value) -> Value {
+        writeln!(self.input.as_mut().unwrap(), "{request}").unwrap();
+        self.input.as_mut().unwrap().flush().unwrap();
+        let mut line = String::new();
+        self.output.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|_| panic!("bad response line: {line}"))
+    }
+
+    fn initialize(&mut self) -> Value {
+        self.call(
+            json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}}),
+        )
+    }
+
+    fn search(&mut self, id: i64, query: &str) -> Value {
+        self.call(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                   "params": {"name": "search", "arguments": {"query": query}}}))
+    }
+
+    fn finish(mut self) {
+        drop(self.input.take());
+        let status = self.child.wait().unwrap();
+        assert!(status.success(), "serve exited with {status}");
+    }
+}
+
+fn payload_of(response: &Value) -> Value {
+    response["result"]["structuredContent"].clone()
+}
+
+/// Another process holding the exclusive lock, as a running sync would;
+/// it releases the lock by finishing its sleep on its own.
+fn lock_holder(home: &Home, seconds: u64) -> Child {
+    let lock_file = home.data().join("sync.lock");
+    let marker = home.path().join("lock-held");
+    let child = Command::new("flock")
+        .args(["-x", lock_file.to_str().unwrap(), "sh", "-c"])
+        .arg(format!("touch {}; exec sleep {seconds}", marker.display()))
+        .spawn()
+        .expect("the flock utility (util-linux) is required for this test");
+    for _ in 0..100 {
+        if marker.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(marker.exists(), "the lock holder never started");
+    child
+}
+
+#[test]
+fn serve_waits_out_a_writer_and_then_sees_the_sync() {
+    let home = Home::new();
+    let app = home.project("app");
+    home.session(
+        &app,
+        "aaaa1111",
+        &[user("u1", None, &app, "alphaword work")],
+    );
+    home.ok(&["sync"]);
+
+    let mut serve = Serve::spawn(&home);
+    let hello = serve.initialize();
+    assert_eq!(hello["result"]["serverInfo"]["name"], "memoryd");
+
+    // While a writer holds the lock, a call waits, fails cleanly as a tool
+    // error, and the server stays alive.
+    let mut holder = lock_holder(&home, 10);
+    let blocked = serve.search(2, "alphaword");
+    assert_eq!(blocked["result"]["isError"], true, "{blocked}");
+    let text = blocked["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("another memoryd is writing"), "{text}");
+    holder.wait().unwrap();
+
+    let after = serve.search(3, "alphaword");
+    assert_eq!(
+        payload_of(&after)["results"][0]["session"],
+        "claude-code:aaaa1111"
+    );
+
+    // A sync lands while serve runs; the next call sees it without a restart.
+    home.session(&app, "bbbb2222", &[user("v1", None, &app, "betaword work")]);
+    home.ok(&["sync"]);
+    let fresh = serve.search(4, "betaword");
+    assert_eq!(
+        payload_of(&fresh)["results"][0]["session"],
+        "claude-code:bbbb2222"
+    );
+
+    serve.finish();
+}
+
+#[test]
+fn forget_while_serve_is_running() {
+    let home = Home::new();
+    let app = home.project("app");
+    home.session(
+        &app,
+        "aaaa1111",
+        &[user("u1", None, &app, "preciousword work")],
+    );
+    home.ok(&["sync"]);
+
+    let mut serve = Serve::spawn(&home);
+    serve.initialize();
+    let found = serve.search(2, "preciousword");
+    assert_eq!(payload_of(&found)["results"].as_array().unwrap().len(), 1);
+
+    // Deleting under a running reader: forget succeeds (its WAL purge may
+    // stay pending while the reader holds the log), and serve's next calls
+    // see the session gone.
+    let forgotten = home.run(&["forget", "--yes", "aaaa1111"]);
+    assert!(
+        forgotten.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forgotten.stderr)
+    );
+    let gone = serve.search(3, "preciousword");
+    assert!(
+        payload_of(&gone)["results"].as_array().unwrap().is_empty(),
+        "{gone}"
+    );
+    let read = serve.call(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+               "params": {"name": "read", "arguments": {"session": "claude-code:aaaa1111"}}}));
+    assert_eq!(read["result"]["isError"], true, "{read}");
+    serve.finish();
+
+    // With the reader gone, a sync finishes the purge and the text is out
+    // of the files for good.
+    home.ok(&["sync"]);
+    let status = home.ok(&["status"]);
+    assert!(!status.contains("purge     pending"), "{status}");
+    assert!(!home.data_contains("preciousword"));
+}
+
+#[test]
+fn force_killed_reads_leave_the_store_intact() {
+    let home = Home::new();
+    let app = home.project("app");
+    home.session(&app, "aaaa1111", &[user("u1", None, &app, "durable work")]);
+    home.ok(&["sync"]);
+
+    // A serve process killed outright (SIGKILL) between calls.
+    let mut serve = Serve::spawn(&home);
+    serve.initialize();
+    let found = serve.search(2, "durable");
+    assert_eq!(payload_of(&found)["results"].as_array().unwrap().len(), 1);
+    serve.child.kill().unwrap();
+    serve.child.wait().unwrap();
+    assert!(home.ok(&["status"]).contains("sessions  1"));
+    assert_eq!(home.query("SELECT count(*) FROM sessions"), 1);
+
+    // A status process killed while it waits for the writer's lock.
+    let mut holder = lock_holder(&home, 10);
+    let mut blocked = home.command(&["status"]).spawn().unwrap();
+    thread::sleep(Duration::from_millis(300));
+    blocked.kill().unwrap();
+    blocked.wait().unwrap();
+    holder.wait().unwrap();
+
+    assert!(home.ok(&["status"]).contains("sessions  1"));
+    assert_eq!(home.counts().sessions, 1);
+    assert!(home.data_contains("durable"));
 }
 
 #[test]
