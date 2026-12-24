@@ -232,16 +232,31 @@ fn status(out: &mut impl Write, config_file: &Path, registry_file: &Path) -> Res
             "purge     pending; run `memoryd sync` to remove deleted text from disk"
         )?;
     }
+    let mut scanner: Option<Redactor> = None;
     if version >= 3 {
         let redactor = Redactor::new(&config.privacy.redact_patterns)?;
         let epoch = policy_epoch(redactor.version(), config.privacy.store_tool_output);
         let withheld = store.withheld(&epoch)?;
-        show_withheld(out, &withheld, "not visible; run `memoryd sync`")?;
+        show_withheld(
+            out,
+            &withheld,
+            "not visible; run `memoryd sync`",
+            Some(&redactor),
+        )?;
+        scanner = Some(redactor);
     }
     let problems = store.problems()?;
     if !problems.is_empty() {
         writeln!(out, "problems  {}", problems.len())?;
         for (path, error) in problems {
+            // Stored diagnostics get the final scan too: they are assembled
+            // output, and may predate the current rules.
+            let path = scanner
+                .as_ref()
+                .map_or(path.clone(), |r| r.final_scan(&path).as_str().to_string());
+            let error = scanner
+                .as_ref()
+                .map_or(error.clone(), |r| r.final_scan(&error).as_str().to_string());
             writeln!(out, "    {path}: {error}")?;
         }
     }
@@ -340,7 +355,7 @@ fn serve(config_file: &Path) -> Result<()> {
     let database = config.database_path(&process_env)?;
     let redactor = Redactor::new(&config.privacy.redact_patterns)?;
     let epoch = policy_epoch(redactor.version(), config.privacy.store_tool_output);
-    mcp::serve(&database, &epoch)
+    mcp::serve(&database, &epoch, &redactor)
 }
 
 fn search(out: &mut impl Write, config_file: &Path, args: &SearchArgs) -> Result<()> {
@@ -365,23 +380,42 @@ fn search(out: &mut impl Write, config_file: &Path, args: &SearchArgs) -> Result
     let query = args.query.join(" ");
     let (hits, _total) = store.search(&epoch, &query, args.limit.clamp(1, 100))?;
     if hits.is_empty() {
-        writeln!(out, "no matches for {query}")?;
+        writeln!(
+            out,
+            "no matches for {}",
+            redactor.final_scan(&query).as_str()
+        )?;
     }
     for hit in &hits {
         let when = hit.created_at.map(time::date).unwrap_or_default();
+        // Final scan of the assembled line (the excerpt came from a stored
+        // row; older rules may have left a secret in it).
         writeln!(
             out,
             "{}:{}  {when}  {}  {}",
-            hit.tool, hit.external_id, hit.role, hit.excerpt
+            hit.tool,
+            hit.external_id,
+            hit.role,
+            redactor.final_scan(&hit.excerpt).as_str()
         )?;
     }
     let withheld = store.withheld(&epoch)?;
-    show_withheld(out, &withheld, "not shown; run `memoryd sync`")?;
+    show_withheld(
+        out,
+        &withheld,
+        "not shown; run `memoryd sync`",
+        Some(&redactor),
+    )?;
     Ok(())
 }
 
 /// Withheld sessions and why (C17), shared by `status` and `search`.
-fn show_withheld(out: &mut impl Write, withheld: &[db::WithheldSession], note: &str) -> Result<()> {
+fn show_withheld(
+    out: &mut impl Write,
+    withheld: &[db::WithheldSession],
+    note: &str,
+    scanner: Option<&Redactor>,
+) -> Result<()> {
     if withheld.is_empty() {
         return Ok(());
     }
@@ -395,10 +429,14 @@ fn show_withheld(out: &mut impl Write, withheld: &[db::WithheldSession], note: &
             .locator
             .as_deref()
             .map_or_else(String::new, |locator| format!(" ({locator})"));
+        let reason = scanner.map_or_else(
+            || session.reason.clone(),
+            |r| r.final_scan(&session.reason).as_str().to_string(),
+        );
         writeln!(
             out,
             "    {}:{} [{}] {}{locator}",
-            session.tool, session.external_id, session.category, session.reason
+            session.tool, session.external_id, session.category, reason
         )?;
     }
     Ok(())

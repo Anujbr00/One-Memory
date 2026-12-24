@@ -1246,6 +1246,47 @@ fn force_killed_reads_leave_the_store_intact() {
 }
 
 #[test]
+fn final_scan_covers_stored_rows_on_the_way_out() {
+    let home = Home::new();
+    let app = home.project("app");
+    home.session(
+        &app,
+        "aaaa1111",
+        &[user("u1", None, &app, "innocent start")],
+    );
+    home.ok(&["sync"]);
+
+    // A secret an older rule set left in a stored row, written straight to
+    // the database as a legacy row would be. Ingest never saw it; the final
+    // scan of assembled output is what stands between it and the reader.
+    let secret = format!("sk-ant-api03-{}", "Ab1Cd2Ef3G".repeat(4));
+    let conn = Connection::open(home.database()).unwrap();
+    conn.execute(
+        "UPDATE messages SET content = ?1 WHERE external_id = 'u1'",
+        rusqlite::params![format!("legacyword {secret} tail")],
+    )
+    .unwrap();
+    drop(conn);
+
+    let cli = home.ok(&["search", "legacyword"]);
+    assert!(cli.contains("[redacted]"), "{cli}");
+    assert!(!cli.contains(&secret), "{cli}");
+
+    let mut serve = Serve::spawn(&home);
+    serve.initialize();
+    let found = serve.search(2, "legacyword");
+    let found_text = found.to_string();
+    assert!(!found_text.contains(&secret), "{found_text}");
+    assert!(found_text.contains("[redacted]"), "{found_text}");
+    let read = serve.call(json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+               "params": {"name": "read", "arguments": {"session": "claude-code:aaaa1111"}}}));
+    let read_text = read.to_string();
+    assert!(!read_text.contains(&secret), "{read_text}");
+    assert!(read_text.contains("[redacted]"), "{read_text}");
+    serve.finish();
+}
+
+#[test]
 fn rewound_messages_are_kept_and_marked() {
     let home = Home::new();
     let app = home.project("app");
