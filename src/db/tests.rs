@@ -35,8 +35,9 @@ fn hits(conn: &Connection, table: &str, query: &str) -> i64 {
 
 fn add_message(conn: &Connection, seq: i64, role: &str, kind: &str, text: &str) {
     conn.execute(
-        "INSERT INTO messages (session_id, seq, role, kind, content) VALUES (1, ?1, ?2, ?3, ?4)",
-        params![seq, role, kind, text],
+        "INSERT INTO messages (session_id, seq, role, kind, content, search_parts)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+        params![seq, role, kind, text, identifier_parts(text)],
     )
     .unwrap();
 }
@@ -77,7 +78,9 @@ fn message_search_follows_inserts_updates_and_deletes() {
         "text",
         "Two decisions about get_project_context",
     );
-    assert_eq!(hits(conn, "messages_fts", "decision"), 1, "stemmed");
+    // C10: no stemming under the v1.7 tokenizer.
+    assert_eq!(hits(conn, "messages_fts", "decision"), 0, "not stemmed");
+    assert_eq!(hits(conn, "messages_fts", "decisions"), 1);
     assert_eq!(hits(conn, "messages_fts", "\"get_project_context\""), 1);
 
     conn.execute("UPDATE messages SET content = 'redacted'", [])
@@ -138,6 +141,102 @@ fn memory_search_covers_summaries_and_notes() {
 }
 
 #[test]
+fn identifier_parts_are_indexed_beside_exact_tokens() {
+    // C10 as amended: exact identifiers match as tokens, and their parts
+    // match as parts.
+    assert_eq!(
+        identifier_parts("call replace_rows and getHTTPResponse now"),
+        "replace rows get http response"
+    );
+    let (_dir, store) = store();
+    let conn = &store.conn;
+    add_message(
+        conn,
+        0,
+        "assistant",
+        "text",
+        "call replace_rows after getHTTPResponse",
+    );
+    for query in ["\"replace_rows\"", "rows", "replace", "http", "response"] {
+        assert_eq!(hits(conn, "messages_fts", query), 1, "{query}");
+    }
+    assert_eq!(hits(conn, "messages_fts", "\"replace rows\""), 1);
+    conn.execute(
+        "INSERT INTO messages_fts (messages_fts, rank) VALUES ('integrity-check', 1)",
+        [],
+    )
+    .unwrap();
+}
+
+#[test]
+fn generation_moves_on_committed_loads_and_withheld_reports_why() {
+    let (_dir, mut store) = store();
+    assert_eq!(store.generation().unwrap(), Some(0));
+    assert!(store.store_id().unwrap().is_some());
+
+    // The helper session was stored under another (empty) epoch.
+    let withheld = store.withheld("epoch1").unwrap();
+    assert_eq!(withheld.len(), 1);
+    assert_eq!(withheld[0].category, "policy");
+    store
+        .conn
+        .execute("UPDATE sessions SET policy_epoch = 'epoch1'", [])
+        .unwrap();
+    assert!(store.withheld("epoch1").unwrap().is_empty());
+
+    let redactor = Redactor::new(&[]).unwrap();
+    let session = redactor.id("x");
+    store
+        .withhold(
+            "claude-code",
+            &session,
+            &redactor.text("/a.jsonl"),
+            "incomplete",
+            &redactor.text("2 records could not be read, the first at line 3"),
+            "epoch1",
+            Some(3),
+        )
+        .unwrap();
+    let withheld = store.withheld("epoch1").unwrap();
+    assert_eq!(withheld.len(), 1);
+    assert_eq!(withheld[0].category, "incomplete");
+    assert!(withheld[0].reason.contains("line 3"), "{withheld:?}");
+    assert!(withheld[0].since.is_some());
+
+    let mut writer = store.session_writer("claude-code", &session).unwrap();
+    writer
+        .message(NewMessage {
+            external_id: SafeId::local((0, 1, 0)),
+            role: Role::User,
+            kind: Kind::Text,
+            tool_name: None,
+            content: redactor.text("hello replace_rows"),
+            created_at: None,
+            undone: false,
+            source_line: Some(1),
+            source_block: Some(0),
+        })
+        .unwrap();
+    writer
+        .finish(&SessionMeta {
+            parent: None,
+            title: None,
+            cwd: None,
+            project: None,
+            fingerprint: "fp".to_string(),
+            redaction_version: "1".to_string(),
+            complete: true,
+            locator: Some(redactor.text("/a.jsonl")),
+            policy_epoch: "epoch1".to_string(),
+        })
+        .unwrap();
+
+    assert_eq!(store.generation().unwrap(), Some(1));
+    assert!(store.withheld("epoch1").unwrap().is_empty());
+    assert_eq!(hits(&store.conn, "messages_fts", "rows"), 1);
+}
+
+#[test]
 fn sessions_outlive_their_source_files() {
     let (_dir, store) = store();
     add_message(&store.conn, 0, "user", "text", "kept");
@@ -159,7 +258,7 @@ fn reopening_is_a_no_op_and_newer_schemas_are_refused() {
     let path = dir.path().join("memory.db");
     Store::open(&path).unwrap();
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(store.schema_version().unwrap(), 3);
     store
         .conn
         .execute_batch("PRAGMA user_version = 99")
@@ -186,7 +285,7 @@ fn a_stage_1_database_migrates() {
     drop(conn);
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 2);
+    assert_eq!(store.schema_version().unwrap(), 3);
     assert_eq!(hits(&store.conn, "messages_fts", "older"), 1);
     assert_eq!(store.counts().unwrap().messages, 1);
 }

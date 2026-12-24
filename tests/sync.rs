@@ -300,6 +300,29 @@ fn syncs_once_and_then_only_what_changed() {
 }
 
 #[test]
+fn identifier_parts_are_searchable_after_sync() {
+    let home = Home::new();
+    let app = home.project("app");
+    home.session(
+        &app,
+        "88880001",
+        &[user(
+            "u1",
+            None,
+            &app,
+            "call replace_rows when getHTTPResponse finishes",
+        )],
+    );
+    home.ok(&["sync"]);
+    for query in ["rows", "replace", "http", "response", "\"replace_rows\""] {
+        let sql = format!(
+            "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH '{query}'"
+        );
+        assert_eq!(home.query(&sql), 1, "{query}");
+    }
+}
+
+#[test]
 fn subagents_link_to_their_parent_and_projects_are_repositories() {
     let home = Home::new();
     small_history(&home);

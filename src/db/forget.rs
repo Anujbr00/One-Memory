@@ -8,7 +8,7 @@ use std::fs;
 use anyhow::{Result, ensure};
 use rusqlite::{Connection, TransactionBehavior, params};
 
-use super::{Store, set_state, tombstone};
+use super::{Store, bump_generation, set_state, tombstone};
 use crate::time;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -150,6 +150,15 @@ impl Store {
             [],
             |row| row.get(0),
         )?;
+        tx.execute(
+            "DELETE FROM quarantine WHERE EXISTS
+                 (SELECT 1 FROM sessions s
+                  WHERE s.tool = quarantine.tool
+                    AND s.external_id = quarantine.session_external_id
+                    AND s.id IN (SELECT id FROM temp.chosen))",
+            [],
+        )?;
+        bump_generation(&tx)?;
         tx.execute(
             "DELETE FROM project_summaries WHERE project_id IN
                  (SELECT project_id FROM sessions WHERE id IN (SELECT id FROM temp.chosen))",

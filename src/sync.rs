@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 
 use crate::adapters::{self, Adapter, Content, FileTouch, Kind, Message, Role, SessionRef, Sink};
 use crate::config::Config;
-use crate::db::{NewMessage, SessionMeta, SessionWriter, Store};
+use crate::db::{NewMessage, SessionMeta, SessionWriter, Store, policy_epoch};
 use crate::lock::Lock;
 use crate::paths::Env;
 use crate::project::{self, Excluder};
@@ -94,9 +94,12 @@ pub fn run(
     let home = either("HOME").map(PathBuf::from);
     let mut report = Report::default();
 
+    let epoch = policy_epoch(redactor.version(), config.privacy.store_tool_output);
+    store.set_state("policy_epoch", &redactor.text(&epoch))?;
+
     // First finish what new rules or an interrupted forget left to do.
     if store.state("redaction_version")?.as_deref() != Some(redactor.version()) {
-        report.redacted = store.redact_again(&redactor)?;
+        report.redacted = store.redact_again(&redactor, config.privacy.store_tool_output)?;
     }
     if store.purge_pending()? {
         report.purge_error = store.purge().err().map(|e| format!("{e:#}"));
@@ -107,6 +110,7 @@ pub fn run(
         excluder: &excluder,
         home: home.as_deref(),
         store_tool_output: config.privacy.store_tool_output,
+        policy_epoch: epoch,
     };
     for tool in registry.tools.iter().filter(|tool| tool.enabled) {
         // Folders seen now and folders `init` saw.
@@ -236,6 +240,7 @@ struct Loader<'a> {
     excluder: &'a Excluder,
     home: Option<&'a Path>,
     store_tool_output: bool,
+    policy_epoch: String,
 }
 
 impl Loader<'_> {
@@ -265,8 +270,14 @@ impl Loader<'_> {
             "{:x}",
             Sha256::digest(format!("{}\n{}", adapter.version(), session.fingerprint))
         );
-        let previous = store.fingerprint(tool, &id)?;
-        if previous.as_deref() == Some(fingerprint.as_str()) {
+        let previous = store.load_state(tool, &id)?;
+        let unchanged = previous.as_ref().is_some_and(|state| {
+            state.fingerprint.as_deref() == Some(fingerprint.as_str())
+                && state.policy_epoch == self.policy_epoch
+                && state.quality == "complete"
+                && !state.quarantined
+        });
+        if unchanged {
             return Ok(Outcome::Unchanged);
         }
 
@@ -300,6 +311,13 @@ impl Loader<'_> {
             .cwd
             .as_deref()
             .is_some_and(|cwd| self.redactor.text(cwd).as_str() != cwd);
+        let locator = session.files.first().map(|path| {
+            let shown = match path.file_name() {
+                Some(name) if secret_cwd => Path::new(name),
+                _ => path,
+            };
+            self.redactor.text(&shown.to_string_lossy())
+        });
         for path in &session.files {
             let shown = match path.file_name() {
                 Some(name) if secret_cwd => Path::new(name),
@@ -329,6 +347,8 @@ impl Loader<'_> {
             fingerprint,
             redaction_version: self.redactor.version().to_string(),
             complete: loaded.skipped == 0,
+            locator,
+            policy_epoch: self.policy_epoch.clone(),
         };
         let messages = writer.messages;
         writer.session.finish(&meta)?;
@@ -407,6 +427,8 @@ impl Sink for Writer<'_> {
             content,
             created_at: message.created_at,
             undone: message.undone,
+            source_line: i64::try_from(message.position.1).ok(),
+            source_block: i64::try_from(message.position.2).ok(),
         })?;
         if stored {
             self.messages += 1;
