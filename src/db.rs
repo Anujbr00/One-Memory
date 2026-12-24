@@ -236,6 +236,41 @@ impl Store {
         set_state(&self.conn, key, value.as_str())
     }
 
+    /// Adds one sync's redaction counts (by category) to the stored totals.
+    pub fn add_redactions(&self, counts: &[(&str, u64)]) -> Result<()> {
+        if counts.is_empty() {
+            return Ok(());
+        }
+        let mut totals: serde_json::Map<String, Value> = self
+            .state("redactions")?
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        for (category, hits) in counts {
+            let entry = totals
+                .entry((*category).to_string())
+                .or_insert_with(|| Value::from(0u64));
+            let total = entry.as_u64().unwrap_or(0) + hits;
+            *entry = Value::from(total);
+        }
+        set_state(&self.conn, "redactions", &Value::Object(totals).to_string())
+    }
+
+    /// The stored redaction totals, busiest first; empty categories omitted.
+    pub fn redaction_totals(&self) -> Result<Vec<(String, u64)>> {
+        let mut totals: Vec<(String, u64)> = self
+            .state("redactions")?
+            .and_then(|raw| serde_json::from_str::<serde_json::Map<String, Value>>(&raw).ok())
+            .map(|map| {
+                map.into_iter()
+                    .map(|(name, value)| (name, value.as_u64().unwrap_or(0)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        totals.retain(|(_, hits)| *hits > 0);
+        totals.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        Ok(totals)
+    }
+
     /// Whether `forget` removed this session.
     pub fn is_forgotten(&self, tool: &str, session: &SafeId) -> Result<bool> {
         tombstoned(&self.conn, "session", tool, session)

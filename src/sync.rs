@@ -183,6 +183,7 @@ pub fn run(
                 .any(|dir| excluder.excludes(Path::new(dir)))
         })
         .count();
+    store.add_redactions(&redactor.counts())?;
     store.set_state("last_sync_at", &redactor.text(&time::now().to_string()))?;
     Ok(report)
 }

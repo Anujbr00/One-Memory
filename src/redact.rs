@@ -5,9 +5,10 @@
 //! Patterns miss things. `memoryd forget` is the backstop.
 
 use std::borrow::Cow;
+use std::cell::Cell;
 
 use anyhow::{Context, Result, ensure};
-use regex::{Captures, NoExpand, Regex};
+use regex::{Captures, Regex};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -16,6 +17,10 @@ pub const VERSION: u32 = 1;
 
 const MARK: &str = "[redacted]";
 const DATA_MARK: &str = "[data removed]";
+
+/// Bounds on user-supplied patterns (C14).
+const MAX_CUSTOM_PATTERNS: usize = 64;
+const MAX_PATTERN_CHARS: usize = 4096;
 /// Unbroken base64 this long is a file or an image, not text.
 const DATA_RUN: usize = 1000;
 const DATA_URL: &str =
@@ -25,6 +30,8 @@ const SECRET_FIELD: &str = r"(?i)passw|pwd|secret|token|api[_-]?key|access[_-]?k
 
 struct Rule {
     pattern: &'static str,
+    /// What counts are reported under.
+    category: &'static str,
     /// A cheap test that must pass before the rule runs at all.
     gate: Option<&'static str>,
     /// The capture group holding the secret; 0 is the whole match.
@@ -37,6 +44,7 @@ struct Rule {
 const fn rule(pattern: &'static str) -> Rule {
     Rule {
         pattern,
+        category: "token",
         gate: None,
         group: 0,
         check: always,
@@ -45,9 +53,12 @@ const fn rule(pattern: &'static str) -> Rule {
 
 const RULES: &[Rule] = &[
     // PEM and PGP private keys, up to the end marker or the end of the text.
-    rule(
-        r"-----BEGIN[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\\[rn]|\s)*(?:[A-Za-z-]+: [^\\\r\n]*(?:\\[rn]|\s)+)*[A-Za-z0-9+/=]{16}[\s\S]*?(?:-----END[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\z)",
-    ),
+    Rule {
+        category: "private-key",
+        ..rule(
+            r"-----BEGIN[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----(?:\\[rn]|\s)*(?:[A-Za-z-]+: [^\\\r\n]*(?:\\[rn]|\s)+)*[A-Za-z0-9+/=]{16}[\s\S]*?(?:-----END[A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|\z)",
+        )
+    },
     // Token formats of common providers.
     rule(r"(?-u:\b)sk-ant-[A-Za-z0-9_-]{20,}"),
     Rule {
@@ -79,6 +90,7 @@ const RULES: &[Rule] = &[
     rule(r"(?-u:\b)eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}"),
     // Authorization and cookie headers.
     Rule {
+        category: "header",
         group: 1,
         check: header_value,
         ..rule(
@@ -86,16 +98,19 @@ const RULES: &[Rule] = &[
         )
     },
     Rule {
+        category: "header",
         group: 1,
         check: value_has_digit,
         ..rule(r"(?i)(?-u:\b)bearer\s+([A-Za-z0-9._~+/=-]{16,})")
     },
     Rule {
+        category: "header",
         group: 1,
         ..rule(r#"(?i)(?-u:\b)(?:set-)?cookie:\s*([A-Za-z0-9_.-]+=[^\r\n"'\\]{4,})"#)
     },
     // Passwords in URLs.
     Rule {
+        category: "url-password",
         gate: Some("://"),
         group: 1,
         check: literal_value,
@@ -103,6 +118,7 @@ const RULES: &[Rule] = &[
     },
     // NAME=value, "name": "value" and name: value, where the name says secret.
     Rule {
+        category: "assignment",
         gate: Some(r"(?i)passw|pwd|secret|token|key|credential"),
         group: 2,
         check: assigned_value,
@@ -112,6 +128,7 @@ const RULES: &[Rule] = &[
     },
     // Command-line flags: --token abc, --password=abc.
     Rule {
+        category: "flag",
         gate: Some(r"(?i)-(?:pass|pwd|token|api|secret|client)"),
         group: 1,
         check: flag_value,
@@ -307,6 +324,14 @@ pub struct Redactor {
     data_url: Regex,
     secret_field: Regex,
     version: String,
+    /// Matches hidden by each rule, aligned with `rules`.
+    rule_hits: Vec<Cell<u64>>,
+    /// Data URLs and base64 blobs stripped.
+    data_hits: Cell<u64>,
+    /// JSON fields hidden because their name says secret.
+    field_hits: Cell<u64>,
+    /// Matches hidden by the user's own patterns.
+    custom_hits: Cell<u64>,
 }
 
 impl Redactor {
@@ -323,9 +348,18 @@ impl Redactor {
             let digest = format!("{:x}", Sha256::digest(custom.join("\n")));
             format!("{VERSION}+{}", &digest[..16])
         };
+        ensure!(
+            custom.len() <= MAX_CUSTOM_PATTERNS,
+            "privacy.redact_patterns has {} entries; at most {MAX_CUSTOM_PATTERNS} are allowed",
+            custom.len()
+        );
         let custom = custom
             .iter()
             .map(|pattern| {
+                ensure!(
+                    pattern.chars().count() <= MAX_PATTERN_CHARS,
+                    "privacy.redact_patterns entry is too long; at most {MAX_PATTERN_CHARS} characters are allowed"
+                );
                 let regex = Regex::new(pattern)
                     .with_context(|| format!("bad privacy.redact_patterns entry {pattern:?}"))?;
                 ensure!(
@@ -336,6 +370,10 @@ impl Redactor {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Redactor {
+            rule_hits: vec![Cell::new(0); RULES.len()],
+            data_hits: Cell::new(0),
+            field_hits: Cell::new(0),
+            custom_hits: Cell::new(0),
             rules,
             custom,
             data_url: Regex::new(DATA_URL)?,
@@ -352,32 +390,67 @@ impl Redactor {
     pub fn text(&self, input: &str) -> Redacted {
         let mut text = self.builtin(input);
         for regex in &self.custom {
-            let replaced = match regex.replace_all(&text, NoExpand(MARK)) {
+            let hits = Cell::new(0u64);
+            let replaced = match regex.replace_all(&text, |_: &Captures| {
+                hits.set(hits.get() + 1);
+                MARK
+            }) {
                 Cow::Owned(new) => Some(new),
                 Cow::Borrowed(_) => None,
             };
             if let Some(new) = replaced {
                 text = new;
+                self.custom_hits.set(self.custom_hits.get() + hits.get());
             }
         }
         Redacted(text)
     }
 
+    /// How much each kind of rule has hidden in this process, by category.
+    /// Empty categories are left out; the busiest comes first.
+    pub fn counts(&self) -> Vec<(&'static str, u64)> {
+        let mut totals: Vec<(&'static str, u64)> = Vec::new();
+        let mut add = |category: &'static str, hits: u64| {
+            if hits == 0 {
+                return;
+            }
+            match totals.iter_mut().find(|(name, _)| *name == category) {
+                Some((_, total)) => *total += hits,
+                None => totals.push((category, hits)),
+            }
+        };
+        for (index, (rule, _, _)) in self.rules.iter().enumerate() {
+            add(rule.category, self.rule_hits[index].get());
+        }
+        add("data", self.data_hits.get());
+        add("field", self.field_hits.get());
+        add("custom", self.custom_hits.get());
+        totals.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        totals
+    }
+
     /// The built-in rules alone.
     fn builtin(&self, input: &str) -> String {
         let mut text = self.strip_data(input);
-        for (rule, regex, gate) in &self.rules {
+        for (index, (rule, regex, gate)) in self.rules.iter().enumerate() {
             if gate.as_ref().is_some_and(|gate| !gate.is_match(&text)) {
                 continue;
             }
-            let replaced = match regex
-                .replace_all(&text, |found: &Captures| replacement(rule, &text, found))
-            {
+            let hits = Cell::new(0u64);
+            let replaced = match regex.replace_all(&text, |found: &Captures| {
+                let made = replacement(rule, &text, found);
+                if made != found[0].as_str() {
+                    hits.set(hits.get() + 1);
+                }
+                made
+            }) {
                 Cow::Owned(new) => Some(new),
                 Cow::Borrowed(_) => None,
             };
             if let Some(new) = replaced {
                 text = new;
+                let cell = &self.rule_hits[index];
+                cell.set(cell.get() + hits.get());
             }
         }
         text
@@ -398,6 +471,7 @@ impl Redactor {
                     .iter()
                     .map(|(name, v)| {
                         let v = if self.is_secret_field(name, v) {
+                            self.field_hits.set(self.field_hits.get() + 1);
                             Value::String(MARK.to_string())
                         } else {
                             self.scrub(v)
@@ -441,7 +515,11 @@ impl Redactor {
 
     /// Drops embedded files and images: data URLs and long base64 runs.
     fn strip_data(&self, input: &str) -> String {
-        let text = self.data_url.replace_all(input, NoExpand(DATA_MARK));
+        let url_hits = Cell::new(0u64);
+        let text = self.data_url.replace_all(input, |_: &Captures| {
+            url_hits.set(url_hits.get() + 1);
+            DATA_MARK
+        });
         let bytes = text.as_bytes();
         let is_base64 = |b: u8| b.is_ascii_alphanumeric() || b == b'+' || b == b'/';
         let mut out = String::with_capacity(text.len());
@@ -459,11 +537,13 @@ impl Redactor {
                 while bytes.get(at) == Some(&b'=') {
                     at += 1;
                 }
+                self.data_hits.set(self.data_hits.get() + 1);
                 out.push_str(&text[kept..start]);
                 out.push_str(DATA_MARK);
                 kept = at;
             }
         }
+        self.data_hits.set(self.data_hits.get() + url_hits.get());
         out.push_str(&text[kept..]);
         out
     }
@@ -686,5 +766,56 @@ mod tests {
             assert!(r.id(odd).as_str().starts_with("h-"), "{odd}");
         }
         assert!(!SafeId::local((0, 3, 1)).is_global());
+    }
+
+    #[test]
+    fn counts_are_by_category() {
+        let value = "Tr0ub4dor&3x".repeat(12);
+        let r = Redactor::new(&["specialword[0-9]+".to_string()]).unwrap();
+        let _ = r.text(&format!(
+            "Authorization: Bearer {value}x specialword42 API_KEY={value}"
+        ));
+        let counts = r.counts();
+        assert!(counts.contains(&("header", 1)), "{counts:?}");
+        assert!(counts.contains(&("assignment", 1)), "{counts:?}");
+        assert!(counts.contains(&("custom", 1)), "{counts:?}");
+    }
+
+    #[test]
+    fn a_private_key_and_a_data_blob_count_under_their_categories() {
+        let body = "MIIEowIBAAKCAQEA0Z3VS5JJ".repeat(48);
+        let key =
+            format!("-----BEGIN RSA PRIVATE KEY-----\n{body}\n-----END RSA PRIVATE KEY-----\n");
+        let blob = "QUJD".repeat(300);
+        let r = redactor();
+        let _ = r.text(&format!("{key} then {blob}"));
+        let _ = r.json(&json!({"password": "Tr0ub4dor&3x".repeat(12)}));
+        let counts = r.counts();
+        assert!(counts.contains(&("private-key", 1)), "{counts:?}");
+        assert!(counts.contains(&("data", 1)), "{counts:?}");
+        assert!(counts.contains(&("field", 1)), "{counts:?}");
+    }
+
+    #[test]
+    fn plain_text_counts_nothing() {
+        let r = redactor();
+        let _ = r.text("just a normal sentence about routing tables");
+        assert!(r.counts().is_empty());
+    }
+
+    #[test]
+    fn custom_patterns_are_bounded() {
+        let many = vec!["x+".to_string(); MAX_CUSTOM_PATTERNS + 1];
+        let error = Redactor::new(&many).unwrap_err().to_string();
+        assert!(error.contains("at most"), "{error}");
+
+        let long = vec!["x".repeat(MAX_PATTERN_CHARS + 1)];
+        let error = Redactor::new(&long).unwrap_err().to_string();
+        assert!(error.contains("too long"), "{error}");
+
+        let at_limit = vec!["x".repeat(MAX_PATTERN_CHARS)];
+        assert!(Redactor::new(&at_limit).is_ok());
+        let exactly = vec!["x+".to_string(); MAX_CUSTOM_PATTERNS];
+        assert!(Redactor::new(&exactly).is_ok());
     }
 }
