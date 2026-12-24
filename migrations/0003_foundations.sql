@@ -48,7 +48,7 @@ CREATE UNIQUE INDEX quarantine_by_session_category
     ON quarantine (tool, session_external_id, category);
 CREATE INDEX quarantine_by_tool ON quarantine (tool);
 
--- Rebuild messages_fts with the v1.7 tokenizer and a parts column. The parts
+-- Rebuild messages_fts with the v1.7 tokenizer and a search_parts column. The parts
 -- column is a real messages column, so rebuild/integrity-check stay honest.
 DROP TRIGGER messages_fts_insert;
 DROP TRIGGER messages_fts_delete;
@@ -56,23 +56,23 @@ DROP TRIGGER messages_fts_update;
 DROP TABLE messages_fts;
 CREATE VIRTUAL TABLE messages_fts USING fts5 (
     content,
-    parts,
+    search_parts,
     content = 'messages',
     content_rowid = 'id',
     tokenize = 'unicode61 remove_diacritics 0 tokenchars ''_'''
 );
 CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages BEGIN
-    INSERT INTO messages_fts (rowid, content, parts)
+    INSERT INTO messages_fts (rowid, content, search_parts)
     VALUES (new.id, new.content, new.search_parts);
 END;
 CREATE TRIGGER messages_fts_delete AFTER DELETE ON messages BEGIN
-    INSERT INTO messages_fts (messages_fts, rowid, content, parts)
+    INSERT INTO messages_fts (messages_fts, rowid, content, search_parts)
     VALUES ('delete', old.id, old.content, old.search_parts);
 END;
 CREATE TRIGGER messages_fts_update AFTER UPDATE OF content, search_parts ON messages BEGIN
-    INSERT INTO messages_fts (messages_fts, rowid, content, parts)
+    INSERT INTO messages_fts (messages_fts, rowid, content, search_parts)
     VALUES ('delete', old.id, old.content, old.search_parts);
-    INSERT INTO messages_fts (rowid, content, parts)
+    INSERT INTO messages_fts (rowid, content, search_parts)
     VALUES (new.id, new.content, new.search_parts);
 END;
 INSERT INTO messages_fts (messages_fts) VALUES ('rebuild');
