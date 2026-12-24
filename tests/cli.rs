@@ -80,7 +80,10 @@ fn status_is_read_only() {
     let status = stdout(&memoryd(h, &["status"]));
     assert!(status.contains("schema v3"), "{status}");
     assert_eq!(snapshot(&data), before, "status changed a file");
-    assert!(!data.join("sync.lock").exists(), "status created the lock file");
+    assert!(
+        !data.join("sync.lock").exists(),
+        "status created the lock file"
+    );
 }
 
 #[test]

@@ -315,9 +315,7 @@ fn identifier_parts_are_searchable_after_sync() {
     );
     home.ok(&["sync"]);
     for query in ["rows", "replace", "http", "response", "\"replace_rows\""] {
-        let sql = format!(
-            "SELECT count(*) FROM messages_fts WHERE messages_fts MATCH '{query}'"
-        );
+        let sql = format!("SELECT count(*) FROM messages_fts WHERE messages_fts MATCH '{query}'");
         assert_eq!(home.query(&sql), 1, "{query}");
     }
 }
@@ -499,9 +497,7 @@ fn turning_tool_output_off_withholds_then_hides_on_reload() {
     let out = home.ok(&["sync"]);
     assert!(out.contains("loaded    1 session (2 messages)"), "{out}");
     assert_eq!(
-        home.query(
-            "SELECT count(*) FROM messages WHERE kind = 'tool_result' AND undone = 1"
-        ),
+        home.query("SELECT count(*) FROM messages WHERE kind = 'tool_result' AND undone = 1"),
         1
     );
     let status = home.ok(&["status"]);

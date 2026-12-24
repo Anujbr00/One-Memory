@@ -281,7 +281,11 @@ fn readonly_open_writes_nothing_and_refuses_writes() {
         "query_only refuses writes"
     );
     drop(store);
-    assert_eq!(snapshot(), before, "read-only open left the files untouched");
+    assert_eq!(
+        snapshot(),
+        before,
+        "read-only open left the files untouched"
+    );
 }
 
 #[test]
