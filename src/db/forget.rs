@@ -89,18 +89,27 @@ impl Store {
     /// Sessions other than `rows` that hold copies of their messages: forks and
     /// resumed sessions copy history.
     pub fn sharing(&self, rows: &[i64]) -> Result<Vec<i64>> {
-        choose(&self.conn, rows)?;
-        let mut statement = self.conn.prepare(
+        // Bound parameters, no temp table: this runs on the read-only preview
+        // connection too, where an immutable open refuses temp writes.
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let marks = vec!["?"; rows.len()].join(",");
+        let sql = format!(
             "SELECT DISTINCT other.session_id
              FROM messages AS mine
              JOIN messages AS other ON other.external_id = mine.external_id
-             WHERE mine.session_id IN (SELECT id FROM temp.chosen)
+             WHERE mine.session_id IN ({marks})
                AND mine.external_id NOT LIKE '~%'
-               AND other.session_id NOT IN (SELECT id FROM temp.chosen)
-             ORDER BY other.session_id",
-        )?;
+               AND other.session_id NOT IN ({marks})
+             ORDER BY other.session_id"
+        );
+        let mut statement = self.conn.prepare(&sql)?;
         let found = statement
-            .query_map([], |row| row.get(0))?
+            .query_map(
+                rusqlite::params_from_iter(rows.iter().copied().chain(rows.iter().copied())),
+                |row| row.get(0),
+            )?
             .collect::<rusqlite::Result<_>>()?;
         Ok(found)
     }
