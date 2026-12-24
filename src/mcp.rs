@@ -70,7 +70,7 @@ impl<'a> Live<'a> {
         }
     }
 
-    fn store(&mut self) -> Result<&Store> {
+    fn store(&mut self) -> Result<&mut Store> {
         ensure!(
             self.database.exists(),
             "no store yet; run `memoryd sync` first"
@@ -93,7 +93,7 @@ impl<'a> Live<'a> {
             self.store = Some(store);
             self.stamp = Some(stamp);
         }
-        Ok(self.store.as_ref().expect("just opened"))
+        Ok(self.store.as_mut().expect("just opened"))
     }
 }
 
