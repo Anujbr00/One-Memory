@@ -342,9 +342,10 @@ fn cap_arg(args: &Value) -> usize {
         .map_or(DEFAULT_CAP, |n| (n as usize).clamp(512, MAX_CAP))
 }
 
-/// Cuts a payload to `cap` serialized bytes: items from `array` drop from
-/// the end first, then the longest `text` fields shrink. Anything cut at
-/// all — here or by the caller's paging — is reported as `"truncated"`.
+/// Cuts a payload to `cap` serialized bytes: over-long `text` fields
+/// shrink first (so one huge message is marked, not dropped), then items
+/// drop from the end of `array`. Anything cut at all — here or by the
+/// caller's paging — is reported as `"truncated"`.
 fn apply_cap(mut payload: Value, cap: usize, array: &str, text: &str) -> Value {
     let size = |value: &Value| value.to_string().len();
     let mut truncated = payload
@@ -352,16 +353,16 @@ fn apply_cap(mut payload: Value, cap: usize, array: &str, text: &str) -> Value {
         .and_then(Value::as_bool)
         .unwrap_or(false);
     while size(&payload) > cap {
-        match payload[array].as_array_mut() {
-            Some(items) if !items.is_empty() => {
-                items.pop();
-                truncated = true;
-            }
-            _ => break,
+        if shrink_longest_text(&mut payload, array, text, 1024) {
+            truncated = true;
+        } else if let Some(items) = payload[array].as_array_mut()
+            && !items.is_empty()
+        {
+            items.pop();
+            truncated = true;
+        } else {
+            break;
         }
-    }
-    while size(&payload) > cap && shrink_longest_text(&mut payload, array, text) {
-        truncated = true;
     }
     if truncated {
         payload["truncated"] = json!(true);
@@ -369,16 +370,16 @@ fn apply_cap(mut payload: Value, cap: usize, array: &str, text: &str) -> Value {
     payload
 }
 
-/// Halves the longest `text` field in `array` (at a char boundary, marked
-/// with an ellipsis). False when nothing is left worth shrinking.
-fn shrink_longest_text(payload: &mut Value, array: &str, text: &str) -> bool {
+/// Halves the longest `text` field in `array` longer than `min_len` (at a
+/// char boundary, marked with an ellipsis). False when nothing qualifies.
+fn shrink_longest_text(payload: &mut Value, array: &str, text: &str, min_len: usize) -> bool {
     let Some(items) = payload[array].as_array_mut() else {
         return false;
     };
     let mut best: Option<(usize, usize)> = None;
     for (index, item) in items.iter().enumerate() {
         if let Some(field) = item.get(text).and_then(Value::as_str)
-            && field.len() > 24
+            && field.len() > min_len
             && best.is_none_or(|(_, longest)| field.len() > longest)
         {
             best = Some((index, field.len()));
