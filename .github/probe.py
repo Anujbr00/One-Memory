@@ -15,6 +15,39 @@ def emit(name, text, props=""):
             break
 
 
+import json
+
+if len(sys.argv) > 1 and sys.argv[1] == "clippy":
+    result = subprocess.run(
+        ["cargo", "clippy", "--locked", "--all-targets", "--message-format=json"],
+        capture_output=True,
+        text=True,
+    )
+    for line in result.stdout.splitlines():
+        try:
+            message = json.loads(line)
+        except ValueError:
+            continue
+        if message.get("reason") != "compiler-message":
+            continue
+        diag = message.get("message", {})
+        if diag.get("level") not in ("error", "warning"):
+            continue
+        text = diag.get("message", "")
+        for child in diag.get("children", []):
+            text += "\n" + child.get("message", "")
+        spans = diag.get("spans", [])
+        where = ""
+        if spans:
+            span = spans[0]
+            where = f"file={span.get('file_name', '')},line={span.get('line_start', 1)}"
+        for i in range(0, max(len(text), 1), 850):
+            chunk = text[i : i + 850]
+            print(f"::error{',' + where if where else ''}::{esc('CLIPPY chunk ' + str(i // 850) + ': ' + chunk)}")
+        if result.returncode != 0 and not text:
+            print("::error::CLIPPY::cargo clippy failed without diagnostics")
+    sys.exit(result.returncode)
+
 result = subprocess.run(
     ["cargo", "test", "--locked"],
     capture_output=True,
