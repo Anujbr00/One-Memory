@@ -1433,6 +1433,10 @@ fn cli_lines_are_final_scanned_whole() {
     let listed = home.ok(&["forget"]);
     assert!(!listed.contains(&secret), "title leaked: {listed}");
     assert!(listed.contains("[redacted]"), "{listed}");
+    assert!(
+        listed.contains("title: look [redacted] here"),
+        "title field is labelled: {listed}"
+    );
 
     // A legacy session id holding a secret: the search line must not print it.
     let conn = Connection::open(home.database()).unwrap();
@@ -1847,6 +1851,10 @@ fn forget_purges_everything_and_nothing_comes_back() {
     // Without --yes, nothing answering means no.
     let asked = home.ok(&["forget", "aaaa"]);
     assert!(asked.contains("Delete 2 sessions?"), "{asked}");
+    assert!(
+        asked.contains("title: zebracorn"),
+        "title is labelled: {asked}"
+    );
     assert!(asked.contains("ffff6666"), "lists the fork: {asked}");
     assert!(asked.contains("Nothing was deleted."), "{asked}");
     assert_eq!(home.counts().sessions, 4);

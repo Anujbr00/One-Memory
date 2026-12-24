@@ -708,7 +708,7 @@ fn show(
 
 fn describe(session: &SessionInfo) -> String {
     format!(
-        "{}:{}  {}  {}  {} ({})",
+        "{}:{}  {}  {}  title: {} ({})",
         session.tool,
         session.external_id,
         session.started_at.map_or_else(|| "?".into(), time::date),
