@@ -13,6 +13,7 @@ use super::{SessionInfo, Store};
 pub struct SearchHit {
     pub tool: String,
     pub external_id: String,
+    pub project: Option<String>,
     pub seq: i64,
     pub role: String,
     pub kind: String,
@@ -37,48 +38,68 @@ impl Store {
     /// the exact token in the body or a part of an identifier (amended C10);
     /// body matches rank above parts-only ones. Withheld sessions — the
     /// complement of [`Store::withheld`]'s set — never appear.
-    pub fn search(&self, epoch: &str, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+    pub fn search(
+        &self,
+        epoch: &str,
+        query: &str,
+        limit: usize,
+    ) -> Result<(Vec<SearchHit>, usize)> {
         let terms: Vec<&str> = query.split_whitespace().collect();
         if terms.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         let expression = terms
             .iter()
             .map(|term| fts_term(term))
             .collect::<Vec<_>>()
             .join(" ");
-        let mut statement = self.conn.prepare(
-            "SELECT s.tool, s.external_id, m.seq, m.role, m.kind, m.created_at, m.content
+        // The visibility predicate is the complement of `withheld()`'s set.
+        let visible = "s.quality = 'complete' AND s.policy_epoch = ?2
+               AND NOT EXISTS (SELECT 1 FROM quarantine q
+                               WHERE q.tool = s.tool
+                                 AND q.session_external_id = s.external_id)";
+        let total: i64 = self.conn.query_row(
+            &format!(
+                "SELECT count(*) FROM messages_fts
+                 JOIN messages m ON m.id = messages_fts.rowid
+                 JOIN sessions s ON s.id = m.session_id
+                 WHERE messages_fts MATCH ?1 AND {visible}"
+            ),
+            params![expression, epoch],
+            |row| row.get(0),
+        )?;
+        let mut statement = self.conn.prepare(&format!(
+            "SELECT s.tool, s.external_id, p.identity_key, m.seq, m.role, m.kind,
+                    m.created_at, m.content
              FROM messages_fts
              JOIN messages m ON m.id = messages_fts.rowid
              JOIN sessions s ON s.id = m.session_id
-             WHERE messages_fts MATCH ?1
-               AND s.quality = 'complete' AND s.policy_epoch = ?2
-               AND NOT EXISTS (SELECT 1 FROM quarantine q
-                               WHERE q.tool = s.tool
-                                 AND q.session_external_id = s.external_id)
+             LEFT JOIN projects p ON p.id = s.project_id
+             WHERE messages_fts MATCH ?1 AND {visible}
              ORDER BY bm25(messages_fts, 10.0, 1.0)
-             LIMIT ?3",
-        )?;
+             LIMIT ?3"
+        ))?;
         let rows = statement
             .query_map(params![expression, epoch, limit as i64], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
                     row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, i64>(3)?,
                     row.get::<_, String>(4)?,
-                    row.get::<_, Option<i64>>(5)?,
-                    row.get::<_, String>(6)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<i64>>(6)?,
+                    row.get::<_, String>(7)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows
+        let hits = rows
             .into_iter()
             .map(
-                |(tool, external_id, seq, role, kind, created_at, content)| SearchHit {
+                |(tool, external_id, project, seq, role, kind, created_at, content)| SearchHit {
                     tool,
                     external_id,
+                    project: project.and_then(|key| key.strip_prefix("path:").map(str::to_string)),
                     seq,
                     role,
                     kind,
@@ -86,7 +107,8 @@ impl Store {
                     excerpt: excerpt(&content, &terms),
                 },
             )
-            .collect())
+            .collect();
+        Ok((hits, total.max(0) as usize))
     }
 
     /// Visible sessions, newest first: `sessions()` minus the withheld set.
@@ -114,8 +136,9 @@ impl Store {
         epoch: &str,
         tool: &str,
         external_id: &str,
+        offset: usize,
         limit: usize,
-    ) -> Result<Option<Vec<MessageRow>>> {
+    ) -> Result<Option<(Vec<MessageRow>, usize)>> {
         let session_id: Option<i64> = self
             .conn
             .query_row(
@@ -138,12 +161,17 @@ impl Store {
         if visible != 1 {
             return Ok(None);
         }
+        let total: i64 = self.conn.query_row(
+            "SELECT count(*) FROM messages WHERE session_id = ?1",
+            [session_id],
+            |row| row.get(0),
+        )?;
         let mut statement = self.conn.prepare(
             "SELECT seq, role, kind, tool_name, content, created_at, source_line, source_block
-             FROM messages WHERE session_id = ?1 ORDER BY seq LIMIT ?2",
+             FROM messages WHERE session_id = ?1 ORDER BY seq LIMIT ?2 OFFSET ?3",
         )?;
         let rows = statement
-            .query_map(params![session_id, limit as i64], |row| {
+            .query_map(params![session_id, limit as i64, offset as i64], |row| {
                 Ok(MessageRow {
                     seq: row.get(0)?,
                     role: row.get(1)?,
@@ -156,7 +184,7 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Some(rows))
+        Ok(Some((rows, total.max(0) as usize)))
     }
 }
 
