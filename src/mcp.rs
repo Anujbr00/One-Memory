@@ -1,6 +1,6 @@
 //! MCP over stdio (stage 2B, C18): exactly three read-only tools —
-//! `search`, `recent`, `read`. No network and no writes: every call reads a
-//! snapshot of the store (re-taken when the store changes), and every
+//! `search`, `recent`, `read`. No network and no writes: calls read through
+//! a cached read-only connection (refreshed when the store changes), and every
 //! result reports withheld sessions with their reasons (C17) instead of
 //! silently omitting them. Stdout is the protocol channel; nothing else
 //! may print there.
@@ -48,7 +48,7 @@ fn stamp_of(path: &Path) -> Option<Stamp> {
     Some((meta.len(), meta.mtime(), meta.mtime_nsec(), meta.ino()))
 }
 
-/// The cached snapshot, refreshed when the live files change.
+/// The cached read connection, refreshed when the live files change.
 struct Live<'a> {
     database: &'a Path,
     store: Option<Store>,
@@ -73,7 +73,7 @@ impl<'a> Live<'a> {
             .database
             .parent()
             .context("the database has no folder")?;
-        // Brief shared lock: only while the snapshot is copied.
+        // Brief shared lock while (re)opening, as in `status`.
         let _lock = lock::acquire_shared_if_present(dir, Duration::from_secs(5))?;
         let mut wal = self.database.as_os_str().to_owned();
         wal.push("-wal");

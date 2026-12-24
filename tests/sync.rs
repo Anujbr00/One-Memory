@@ -850,7 +850,25 @@ fn mcp_serves_search_recent_and_read_only() {
     assert_eq!(by_id(8)["error"]["code"], -32602, "unknown tool");
     assert_eq!(by_id(9)["error"]["code"], -32601, "unknown method");
 
-    assert_eq!(listing(), before, "serve wrote nothing to the store");
+    // Serve may leave SQLite's own sidecars (owner-only, C12 as amended);
+    // the database and lock files must be byte-identical.
+    let after = listing();
+    for (name, bytes) in &before {
+        if name.ends_with("-shm") {
+            continue;
+        }
+        assert_eq!(after.get(name), Some(bytes), "{name} changed by serve");
+    }
+    for name in after.keys() {
+        if !before.contains_key(name) {
+            assert!(
+                name.ends_with("-wal") || name.ends_with("-shm"),
+                "serve created {name}"
+            );
+            let mode = fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{name} is not owner-only");
+        }
+    }
 }
 
 #[test]
@@ -1003,6 +1021,26 @@ fn reads_in_another_process_write_nothing_while_a_writer_holds_the_lock() {
     };
     let before = listing();
     assert!(before.contains_key("memory.db"), "{before:?}");
+    // A read may leave SQLite's own -wal/-shm behind (owner-only, C12 as
+    // amended); everything else must be byte-identical.
+    let assert_only_sidecars_added = |after: &BTreeMap<String, Vec<u8>>| {
+        for (name, bytes) in &before {
+            if name.ends_with("-shm") {
+                continue;
+            }
+            assert_eq!(after.get(name), Some(bytes), "{name} changed by a read");
+        }
+        for name in after.keys() {
+            if !before.contains_key(name) {
+                assert!(
+                    name.ends_with("-wal") || name.ends_with("-shm"),
+                    "read created {name}"
+                );
+                let mode = fs::metadata(dir.join(name)).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{name} is not owner-only");
+            }
+        }
+    };
 
     // Another process holds the exclusive lock, as a running sync would.
     let lock_file = dir.join("sync.lock");
@@ -1038,7 +1076,7 @@ fn reads_in_another_process_write_nothing_while_a_writer_holds_the_lock() {
     // Unblocked, the same read succeeds and still writes nothing.
     let status = home.ok(&["status"]);
     assert!(status.contains("sessions  1"), "{status}");
-    assert_eq!(listing(), before, "the read wrote nothing");
+    assert_only_sidecars_added(&listing());
 
     // A real sync and a real read, in two processes at once: the sync
     // lands, and the store is intact afterwards either way.

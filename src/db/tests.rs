@@ -237,8 +237,9 @@ fn generation_moves_on_committed_loads_and_withheld_reports_why() {
 }
 
 #[test]
-fn readonly_open_writes_nothing_and_refuses_writes() {
+fn readonly_open_leaves_the_database_untouched_and_refuses_writes() {
     use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
 
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("memory.db");
@@ -282,35 +283,32 @@ fn readonly_open_writes_nothing_and_refuses_writes() {
     );
     drop(store);
     let after = snapshot();
-    let mut problems = Vec::new();
+    // The database file is untouched. The only files a read may leave
+    // behind are SQLite's own -wal/-shm, owner-only like the database
+    // itself (C12 as amended); -shm contents are SQLite's business.
+    let is_sidecar = |path: &Path| {
+        let name = path.file_name().unwrap().to_string_lossy();
+        name.ends_with("-wal") || name.ends_with("-shm")
+    };
     for (path, (bytes, mtime)) in &after {
         match before.get(path) {
-            None => problems.push(format!("created {}", path.display())),
+            None => {
+                assert!(is_sidecar(path), "created {}", path.display());
+                let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{} is not owner-only", path.display());
+            }
             Some((before_bytes, before_mtime)) => {
-                if before_bytes != bytes {
-                    problems.push(format!(
-                        "bytes changed {} ({} -> {} bytes)",
-                        path.display(),
-                        before_bytes.len(),
-                        bytes.len()
-                    ));
+                if is_sidecar(path) {
+                    continue;
                 }
-                if before_mtime != mtime {
-                    problems.push(format!("mtime changed {}", path.display()));
-                }
+                assert_eq!(before_bytes, bytes, "bytes changed {}", path.display());
+                assert_eq!(before_mtime, mtime, "mtime changed {}", path.display());
             }
         }
     }
     for path in before.keys() {
-        if !after.contains_key(path) {
-            problems.push(format!("removed {}", path.display()));
-        }
+        assert!(after.contains_key(path), "removed {}", path.display());
     }
-    assert!(
-        problems.is_empty(),
-        "read-only open: {}",
-        problems.join("; ")
-    );
 }
 
 #[test]
