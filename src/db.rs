@@ -9,7 +9,7 @@ mod tests;
 
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -154,20 +154,40 @@ impl Store {
         })
     }
 
-    /// Opens the store read-only: no file creation, no migration, no journal
-    /// or WAL writes, and no statement may write (`query_only`). A database
-    /// that needs crash recovery simply fails to open here; callers report
-    /// `recovery-required` instead of opening it read-write (C12).
+    /// Opens the store read-only: no migration, no journal writes, and no
+    /// statement may write (`query_only`). A database that needs crash
+    /// recovery simply fails to open here; callers report `recovery-required`
+    /// instead of opening it read-write (C12).
+    ///
+    /// A plain read-only WAL open creates `-shm` (and an empty `-wal`). When
+    /// the WAL is empty — the clean state after a writer closes — every
+    /// committed byte is in the main file, so an `immutable=1` open reads it
+    /// while creating nothing. With a non-empty WAL a normal read-only open
+    /// is used instead and recovery may need its scratch files.
     pub fn open_readonly(path: &Path) -> Result<Store> {
-        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .with_context(|| format!("opening {} read-only", path.display()))?;
-        conn.busy_timeout(Duration::from_secs(5))?;
-        conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;")?;
         let mut wal = OsString::from(path);
         wal.push("-wal");
+        let wal_path = PathBuf::from(&wal);
+        let wal_bytes = fs::metadata(&wal_path).map_or(0, |meta| meta.len());
+        let conn = if wal_bytes == 0 {
+            let shown = path.display().to_string();
+            let shown = shown
+                .replace('%', "%25")
+                .replace('?', "%3F")
+                .replace('#', "%23");
+            Connection::open_with_flags(
+                format!("file:{shown}?mode=ro&immutable=1"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+            )
+        } else {
+            Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        }
+        .with_context(|| format!("opening {} read-only", path.display()))?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;")?;
         Ok(Store {
             conn,
-            wal: wal.into(),
+            wal: wal_path,
         })
     }
 
