@@ -550,6 +550,73 @@ fn only_forget_deletes() {
 }
 
 #[test]
+fn damaged_refresh_keeps_the_prior_snapshot_withheld_and_retries() {
+    let home = Home::new();
+    let app = home.project("app");
+    let records = [
+        user("u1", None, &app, "zebrafirst"),
+        assistant("a1", "u1", &app, "ready"),
+        user("u2", Some("a1"), &app, "after the damage"),
+    ];
+    let path = home.session(&app, "99990001", &records[..2]);
+    home.ok(&["sync"]);
+    assert_eq!(home.query("SELECT count(*) FROM messages"), 2);
+
+    // Damage the source: line 3 cannot be read, line 4 is new and valid.
+    let mut text = fs::read_to_string(&path).unwrap();
+    text.push_str("{broken\n");
+    text.push_str(&records[2].to_string());
+    text.push('\n');
+    fs::write(&path, text).unwrap();
+
+    for _ in 0..2 {
+        // The same damaged input is retried, not taken as unchanged.
+        let out = home.ok(&["sync"]);
+        assert!(out.contains("withheld  1 session"), "{out}");
+        assert_eq!(home.query("SELECT count(*) FROM messages"), 2);
+        assert!(home.data_contains("zebrafirst"), "prior snapshot kept");
+    }
+    assert_eq!(
+        home.query("SELECT attempts FROM quarantine WHERE category = 'incomplete'"),
+        2
+    );
+    let status = home.ok(&["status"]);
+    assert!(status.contains("withheld  1 session"), "{status}");
+    assert!(status.contains("99990001"), "{status}");
+    assert!(status.contains("[incomplete]"), "{status}");
+    assert!(status.contains("line 3"), "{status}");
+
+    // Repair the source: the clean refresh publishes, and clears withholding.
+    write_records(&path, &records);
+    let out = home.ok(&["sync"]);
+    assert!(out.contains("loaded    1 session (3 messages)"), "{out}");
+    assert_eq!(home.query("SELECT count(*) FROM messages"), 3);
+    assert!(!home.ok(&["status"]).contains("withheld"), "status");
+}
+
+#[test]
+fn a_damaged_new_session_is_withheld_not_stored() {
+    let home = Home::new();
+    let app = home.project("app");
+    let path = home.transcript(&app, "99990002");
+    let good = user("u1", None, &app, "brand new work");
+    fs::write(&path, format!("{{broken\n{good}\n")).unwrap();
+
+    let out = home.ok(&["sync"]);
+    assert!(out.contains("withheld  1 session"), "{out}");
+    assert_eq!(home.counts().sessions, 0);
+    assert_eq!(home.counts().messages, 0);
+    let status = home.ok(&["status"]);
+    assert!(status.contains("99990002"), "{status}");
+    assert!(status.contains("[incomplete]"), "{status}");
+
+    write_records(&path, std::slice::from_ref(&good));
+    let out = home.ok(&["sync"]);
+    assert!(out.contains("loaded    1 session (1 message)"), "{out}");
+    assert!(!home.ok(&["status"]).contains("withheld"), "status");
+}
+
+#[test]
 fn rewound_messages_are_kept_and_marked() {
     let home = Home::new();
     let app = home.project("app");
