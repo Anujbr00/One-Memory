@@ -26,7 +26,7 @@ use crate::redact::{Redacted, Redactor, SafeId};
 use crate::time;
 
 pub use forget::{Forgotten, SessionInfo, with_subagents};
-pub use read::{MessageRow, SearchHit};
+pub use read::{MessageRow, SearchHit, SearchOptions};
 
 /// Applied in order; `PRAGMA user_version` records how many have run.
 const MIGRATIONS: &[&str] = &[

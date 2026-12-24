@@ -34,6 +34,15 @@ pub struct MessageRow {
     pub source_block: Option<i64>,
 }
 
+/// What a search may see beyond plain visible text (plan 2B): messages the
+/// user rewound past (`undone`) and tool calls/results are hidden unless
+/// the caller explicitly asks for them (M6).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct SearchOptions {
+    pub include_undone: bool,
+    pub include_tools: bool,
+}
+
 impl Store {
     /// Bounds the next queries on this connection to `budget` (5 s for
     /// search/read, plan limits): a progress handler aborts a query that
@@ -55,6 +64,7 @@ impl Store {
         epoch: &str,
         query: &str,
         limit: usize,
+        options: SearchOptions,
     ) -> Result<(Vec<SearchHit>, usize)> {
         self.arm_deadline(crate::budget::SEARCH_DEADLINE)?;
         let terms: Vec<&str> = query.split_whitespace().collect();
@@ -71,12 +81,22 @@ impl Store {
                AND NOT EXISTS (SELECT 1 FROM quarantine q
                                WHERE q.tool = s.tool
                                  AND q.session_external_id = s.external_id)";
+        // Message-level visibility (M6): undone and tool rows are opt-in.
+        let mut message_visible = String::new();
+        if !options.include_undone {
+            message_visible.push_str(" AND m.undone = 0");
+        }
+        if !options.include_tools {
+            message_visible.push_str(
+                " AND m.kind NOT IN ('tool_result', 'tool_call') AND m.role <> 'tool'",
+            );
+        }
         let total: i64 = self.conn.query_row(
             &format!(
                 "SELECT count(*) FROM messages_fts
                  JOIN messages m ON m.id = messages_fts.rowid
                  JOIN sessions s ON s.id = m.session_id
-                 WHERE messages_fts MATCH ?1 AND {visible}"
+                 WHERE messages_fts MATCH ?1 AND {visible}{message_visible}"
             ),
             params![expression, epoch],
             |row| row.get(0),
@@ -88,7 +108,7 @@ impl Store {
              JOIN messages m ON m.id = messages_fts.rowid
              JOIN sessions s ON s.id = m.session_id
              LEFT JOIN projects p ON p.id = s.project_id
-             WHERE messages_fts MATCH ?1 AND {visible}
+             WHERE messages_fts MATCH ?1 AND {visible}{message_visible}
              ORDER BY bm25(messages_fts, 10.0, 1.0)
              LIMIT ?3"
         ))?;
