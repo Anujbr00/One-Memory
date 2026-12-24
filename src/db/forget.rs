@@ -196,13 +196,15 @@ impl Store {
         Ok(self.state("purge_pending")?.is_some())
     }
 
-    /// Rewrites the database so that deleted text is gone from its files, and
-    /// checks that the write-ahead log was emptied.
+    /// Removes deleted text from the files: `secure_delete` zeroes freed
+    /// pages as rows go, FTS `optimize` merges the index segments, and the
+    /// WAL is truncated and checked empty. No automatic `VACUUM` (C9): the
+    /// byte-scan tests prove forgotten text is gone from the database, FTS
+    /// and WAL files without rewriting the whole database.
     pub fn purge(&mut self) -> Result<()> {
         self.conn.execute_batch(
             "INSERT INTO messages_fts (messages_fts) VALUES ('optimize');
-             INSERT INTO memory_fts (memory_fts) VALUES ('optimize');
-             VACUUM;",
+             INSERT INTO memory_fts (memory_fts) VALUES ('optimize');",
         )?;
         let busy: i64 = self
             .conn
