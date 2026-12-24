@@ -791,16 +791,26 @@ impl Reader<'_> {
         result: &Value,
         sink: &mut dyn Sink,
     ) -> Result<()> {
-        let call = result["tool_use_id"]
+        let (on_instructions, tool) = result["tool_use_id"]
             .as_str()
-            .and_then(|id| self.calls.get(id));
-        if call.is_some_and(|call| call.on_instructions) {
+            .and_then(|id| self.calls.get(id))
+            .map_or((false, None), |call| {
+                (call.on_instructions, Some(call.name.clone()))
+            });
+        if on_instructions {
             return Ok(());
         }
         let text = block_text(&result["content"]);
         let text = Content::Text(strip_reminders(&text).to_string());
-        let tool = call.map(|call| call.name.as_str());
-        self.emit(at, block, Role::Tool, Kind::ToolResult, tool, text, sink)
+        self.emit(
+            at,
+            block,
+            Role::Tool,
+            Kind::ToolResult,
+            tool.as_deref(),
+            text,
+            sink,
+        )
     }
 
     fn assistant(&mut self, at: &At, record: &Value, sink: &mut dyn Sink) -> Result<()> {
@@ -1202,7 +1212,7 @@ mod tests {
         fs::write(&path, "{}\n").unwrap();
         let link = dir.path().join("s2.jsonl");
         std::os::unix::fs::symlink(&path, &link).unwrap();
-        let sessions = ClaudeCode.list(&[link]).unwrap();
+        let sessions = ClaudeCode.list(std::slice::from_ref(&link)).unwrap();
         assert!(sessions.is_empty(), "a link is not a source: {sessions:?}");
         assert!(open_stable(&link).is_err());
     }
