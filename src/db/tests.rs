@@ -274,6 +274,15 @@ fn readonly_open_leaves_the_database_untouched_and_refuses_writes() {
     let store = Store::open_readonly(&path).unwrap();
     assert_eq!(store.schema_version().unwrap(), 3);
     assert_eq!(store.counts().unwrap().messages, 1);
+    // While the read connection is open, any sidecar SQLite has made beside
+    // the database is owner-only, like the database file itself.
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = dir.path().join(format!("memory.db{suffix}"));
+        if sidecar.exists() {
+            let mode = std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{sidecar:?} is not owner-only");
+        }
+    }
     assert!(
         store
             .conn
