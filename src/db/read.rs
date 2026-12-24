@@ -37,11 +37,12 @@ pub struct MessageRow {
 impl Store {
     /// Bounds the next queries on this connection to `budget` (5 s for
     /// search/read, plan limits): a progress handler aborts a query that
-    /// runs past it, so a huge store cannot hang a reader.
+    /// runs past it, so a huge store cannot hang a reader. (In rusqlite
+    /// the callback's `true` means "stop".)
     pub(crate) fn arm_deadline(&mut self, budget: Duration) -> Result<()> {
         let started = Instant::now();
         self.conn
-            .progress_handler(1024, Some(move || started.elapsed() < budget))?;
+            .progress_handler(1024, Some(move || started.elapsed() >= budget))?;
         Ok(())
     }
 
