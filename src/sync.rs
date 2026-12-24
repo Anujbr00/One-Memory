@@ -106,6 +106,7 @@ pub fn run(
         redactor: &redactor,
         excluder: &excluder,
         home: home.as_deref(),
+        store_tool_output: config.privacy.store_tool_output,
     };
     for tool in registry.tools.iter().filter(|tool| tool.enabled) {
         // Folders seen now and folders `init` saw.
@@ -234,6 +235,7 @@ struct Loader<'a> {
     redactor: &'a Redactor,
     excluder: &'a Excluder,
     home: Option<&'a Path>,
+    store_tool_output: bool,
 }
 
 impl Loader<'_> {
@@ -383,8 +385,12 @@ impl Sink for Writer<'_> {
         if content.is_blank() {
             return Ok(());
         }
-        // Cut only after redaction, which has seen the whole text.
         if message.kind == Kind::ToolResult {
+            // Tool result bodies are stored only on opt-in (C7).
+            if !self.loader.store_tool_output {
+                return Ok(());
+            }
+            // Cut only after redaction, which has seen the whole text.
             content = content.cut_middle(TOOL_OUTPUT_KEEP);
         }
         let external_id = match &message.id {
