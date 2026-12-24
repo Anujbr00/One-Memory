@@ -291,6 +291,7 @@ impl Store {
     /// Records a withheld session: category, bounded redacted detail and
     /// locator, the policy epoch attempted, and where the first problem was.
     /// Repeated failures of the same category bump `attempts`, never rows.
+    #[allow(clippy::too_many_arguments)]
     pub fn withhold(
         &self,
         tool: &str,
