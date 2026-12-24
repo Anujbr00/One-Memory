@@ -10,20 +10,39 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Read};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::{Action, Adapter, Content, FileTouch, Kind, Loaded, Message, Role, SessionRef, Sink};
 use crate::time;
 
-/// Longer lines are skipped and counted.
-const MAX_RECORD: u64 = 32 * 1024 * 1024;
+/// Longer lines are drained in bounded chunks, skipped and counted (C15).
+const MAX_RECORD: u64 = 4 * 1024 * 1024;
+/// Per source file.
+const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_LINES_PER_FILE: u64 = 1_000_000;
+/// Per JSON record.
+const MAX_JSON_DEPTH: usize = 64;
+const MAX_JSON_NODES: usize = 100_000;
+const MAX_BLOCKS_PER_RECORD: usize = 256;
+/// Per session, counting every emitted message.
+const MAX_MESSAGES_PER_SESSION: usize = 1_000_000;
+
+/// `O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`: never follow a link to the source,
+/// never block on a FIFO, never leak the descriptor to a child.
+#[cfg(target_os = "linux")]
+const OPEN_FLAGS: i32 = 0o400000 | 0o4000 | 0o2000000;
+#[cfg(target_os = "macos")]
+const OPEN_FLAGS: i32 = 0x0100 | 0x0004 | 0x0100_0000;
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const OPEN_FLAGS: i32 = 0;
 
 /// Files that hold instructions for agents; their contents are not stored.
 const INSTRUCTION_FILES: &[&str] = &[
@@ -47,10 +66,15 @@ impl Adapter for ClaudeCode {
     fn list(&self, files: &[PathBuf]) -> Result<Vec<SessionRef>> {
         let mut sessions: BTreeMap<String, SessionRef> = BTreeMap::new();
         for path in files {
-            // A file that vanishes while we look is simply gone.
-            let Ok(meta) = fs::metadata(path) else {
+            // A file that vanishes while we look is simply gone. Links and
+            // multiply-linked files are not sources (C16).
+            let Ok(meta) = fs::symlink_metadata(path) else {
                 continue;
             };
+            if !meta.is_file() || meta.nlink() != 1 {
+                continue;
+            }
+            let stamp = stamp_of(&meta);
             let Some((id, parent)) = identify(path) else {
                 continue;
             };
@@ -63,11 +87,15 @@ impl Adapter for ClaudeCode {
             session.files.push(path.clone());
             writeln!(
                 session.fingerprint,
-                "{}\0{}\0{}.{}",
+                "{}\0{}\0{}\0{}\0{}.{}\0{}.{}",
                 path.display(),
-                meta.size(),
-                meta.mtime(),
-                meta.mtime_nsec()
+                stamp.dev,
+                stamp.ino,
+                stamp.size,
+                stamp.mtime,
+                stamp.mtime_nsec,
+                stamp.ctime,
+                stamp.ctime_nsec
             )?;
         }
         Ok(sessions.into_values().collect())
@@ -91,10 +119,19 @@ impl Adapter for ClaudeCode {
                 scan,
                 calls: HashMap::new(),
                 steering: scan.steering.clone(),
+                emitted: 0,
             };
-            let skips = for_each_record(path, scan.len, |line, record| {
-                reader.record(line, &record, sink)
-            })?;
+            let stats = for_each_record(path, |line, record| reader.record(line, &record, sink))?;
+            // Both passes must have accepted exactly the same bytes (C16).
+            ensure!(
+                stats.last_complete,
+                "source file has an unfinished last line"
+            );
+            ensure!(
+                stats.hash == scan.hash && stats.bytes == scan.bytes,
+                "source file changed while reading"
+            );
+            let skips = stats.skips;
             loaded.skipped += skips.count;
             if let Some(line) = skips.first
                 && loaded.skipped_at.is_none()
@@ -141,7 +178,7 @@ fn identify(path: &Path) -> Option<(String, Option<String>)> {
 }
 
 fn first_session_id(path: &Path) -> Option<String> {
-    let file = File::open(path).ok()?;
+    let (file, _stamp) = open_stable(path).ok()?;
     BufReader::new(file.take(1024 * 1024))
         .lines()
         .take(20)
@@ -165,19 +202,159 @@ impl Skips {
     }
 }
 
-/// Calls `each` with every record in the first `len` bytes of `path`, one line
-/// at a time.
+/// Identity and timestamps of a source file, from one stat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    ctime: i64,
+    ctime_nsec: i64,
+    nlink: u64,
+}
+
+fn stamp_of(meta: &fs::Metadata) -> Stamp {
+    Stamp {
+        dev: meta.dev(),
+        ino: meta.ino(),
+        size: meta.size(),
+        mtime: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        ctime: meta.ctime(),
+        ctime_nsec: meta.ctime_nsec(),
+        nlink: meta.nlink(),
+    }
+}
+
+/// Opens a source file without following links, and stamps the descriptor.
+/// Only regular, single-link files within the size limit are accepted.
+fn open_stable(path: &Path) -> Result<(File, Stamp)> {
+    let context = || format!("reading {}", path.display());
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(OPEN_FLAGS)
+        .open(path)
+        .with_context(context)?;
+    let meta = file.metadata().with_context(context)?;
+    let stamp = stamp_of(&meta);
+    ensure!(
+        meta.is_file() && stamp.nlink == 1,
+        "source file changed type: not a regular single-link file"
+    );
+    ensure!(
+        stamp.size <= MAX_FILE_BYTES,
+        "source file limit: {} bytes is too large",
+        stamp.size
+    );
+    Ok((file, stamp))
+}
+
+/// After EOF: the descriptor, the bytes read and the directory entry must
+/// still be the same file with the same stamps and size (C16).
+fn check_stable(path: &Path, file: &File, before: &Stamp, bytes: u64) -> Result<()> {
+    let context = || format!("reading {}", path.display());
+    let after = stamp_of(&file.metadata().with_context(context)?);
+    ensure!(
+        after == *before && after.size == bytes,
+        "source file changed while reading"
+    );
+    let entry = fs::symlink_metadata(path).with_context(context)?;
+    ensure!(
+        !entry.file_type().is_symlink(),
+        "source file changed while reading"
+    );
+    let entry = stamp_of(&entry);
+    ensure!(
+        entry.dev == before.dev && entry.ino == before.ino && entry.nlink == 1,
+        "source file changed while reading"
+    );
+    Ok(())
+}
+
+/// Drains the rest of an oversized line in bounded chunks, hashing the
+/// discarded tail like every other consumed byte.
+fn drain_line(reader: &mut BufReader<File>, hasher: &mut Sha256, path: &Path) -> Result<u64> {
+    let context = || format!("reading {}", path.display());
+    let mut total = 0u64;
+    loop {
+        let chunk = reader.fill_buf().with_context(context)?;
+        if chunk.is_empty() {
+            return Ok(total);
+        }
+        let upto = chunk
+            .iter()
+            .position(|&b| b == b'\n')
+            .map_or(chunk.len(), |at| at + 1);
+        let done = chunk[upto - 1] == b'\n';
+        hasher.update(&chunk[..upto]);
+        total += upto as u64;
+        reader.consume(upto);
+        if done {
+            return Ok(total);
+        }
+    }
+}
+
+/// JSON structure limits for one record: depth, node count, and content
+/// blocks. Checked after parsing, before the record is handed on.
+fn within_limits(record: &Value) -> bool {
+    let mut nodes = 0usize;
+    let mut blocks = 0usize;
+    let mut stack: Vec<(&Value, usize, bool)> = vec![(record, 1, false)];
+    while let Some((value, depth, in_content)) = stack.pop() {
+        nodes += 1;
+        if nodes > MAX_JSON_NODES || depth > MAX_JSON_DEPTH {
+            return false;
+        }
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    let is_content = key == "content" && child.is_array();
+                    stack.push((child, depth + 1, is_content));
+                }
+            }
+            Value::Array(items) => {
+                if in_content {
+                    blocks += items.len();
+                    if blocks > MAX_BLOCKS_PER_RECORD {
+                        return false;
+                    }
+                }
+                for child in items {
+                    stack.push((child, depth + 1, false));
+                }
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
+struct ReadStats {
+    skips: Skips,
+    bytes: u64,
+    hash: String,
+    last_complete: bool,
+}
+
+/// Calls `each` with every record in `path`, one line at a time, from a
+/// stable descriptor. Every consumed byte is hashed once, oversized tails
+/// included; the file is rechecked after EOF.
 fn for_each_record(
     path: &Path,
-    len: u64,
     mut each: impl FnMut(u64, Value) -> Result<()>,
-) -> Result<Skips> {
+) -> Result<ReadStats> {
     let context = || format!("reading {}", path.display());
-    let file = File::open(path).with_context(context)?;
-    let mut reader = BufReader::new(file.take(len));
+    let (file, before) = open_stable(path)?;
+    let mut reader = BufReader::new(file);
+    let mut hasher = Sha256::new();
     let mut buffer = Vec::new();
     let mut skips = Skips::default();
-    let mut number = 0;
+    let mut number = 0u64;
+    let mut bytes = 0u64;
+    let mut last_complete = true;
     loop {
         buffer.clear();
         let read = (&mut reader)
@@ -185,12 +362,21 @@ fn for_each_record(
             .read_until(b'\n', &mut buffer)
             .with_context(context)?;
         if read == 0 {
-            return Ok(skips);
+            break;
         }
+        hasher.update(&buffer);
+        bytes += read as u64;
         number += 1;
+        ensure!(bytes <= MAX_FILE_BYTES, "source file limit: too large");
+        ensure!(
+            number <= MAX_LINES_PER_FILE,
+            "source file limit: too many lines"
+        );
         let complete = buffer.ends_with(b"\n");
+        last_complete = complete;
         if !complete && buffer.len() as u64 > MAX_RECORD {
-            reader.skip_until(b'\n').with_context(context)?;
+            bytes += drain_line(&mut reader, &mut hasher, path)?;
+            ensure!(bytes <= MAX_FILE_BYTES, "source file limit: too large");
             skips.add(number);
             continue;
         }
@@ -199,19 +385,29 @@ fn for_each_record(
             continue;
         }
         match serde_json::from_slice::<Value>(line) {
-            Ok(record) => each(number, record)?,
+            Ok(record) if within_limits(&record) => each(number, record)?,
+            Ok(_) => skips.add(number),
             // A last line without a newline is still being written.
             Err(_) if !complete => {}
             Err(_) => skips.add(number),
         }
     }
+    check_stable(path, reader.get_ref(), &before, bytes)?;
+    Ok(ReadStats {
+        skips,
+        bytes,
+        hash: format!("{:x}", hasher.finalize()),
+        last_complete,
+    })
 }
 
 /// What the whole file says, needed before its first message is stored.
 #[derive(Default)]
 struct Scan {
-    /// Bytes read; the second pass reads the same ones.
-    len: u64,
+    /// Bytes and hash of the accepted first pass; the second pass must
+    /// accept exactly the same ones.
+    bytes: u64,
+    hash: String,
     cwds: HashSet<String>,
     ids: HashSet<u64>,
     custom_title: Option<String>,
@@ -233,15 +429,9 @@ struct Entry {
 
 impl Scan {
     fn read(path: &Path, sink: &mut dyn Sink) -> Result<Scan> {
-        let len = fs::metadata(path)
-            .with_context(|| format!("reading {}", path.display()))?
-            .len();
-        let mut scan = Scan {
-            len,
-            ..Scan::default()
-        };
+        let mut scan = Scan::default();
         let mut entries = Vec::new();
-        for_each_record(path, len, |_, record| {
+        let stats = for_each_record(path, |_, record| {
             if let Some(cwd) = record["cwd"].as_str()
                 && !scan.cwds.contains(cwd)
             {
@@ -289,6 +479,14 @@ impl Scan {
             }
             Ok(())
         })?;
+        // An unterminated last line is still being written: defer the whole
+        // publication rather than store a prefix of the session.
+        ensure!(
+            stats.last_complete,
+            "source file has an unfinished last line"
+        );
+        scan.bytes = stats.bytes;
+        scan.hash = stats.hash;
         scan.undone = rewound(&entries);
         Ok(scan)
     }
@@ -446,6 +644,8 @@ struct Reader<'a> {
     scan: &'a Scan,
     calls: HashMap<String, Call>,
     steering: HashMap<u64, u32>,
+    /// Messages emitted from this file's passes, against the session cap.
+    emitted: usize,
 }
 
 /// Where a record is and what it says about itself.
@@ -482,7 +682,7 @@ impl Reader<'_> {
 
     #[allow(clippy::too_many_arguments)]
     fn emit(
-        &self,
+        &mut self,
         at: &At,
         block: usize,
         role: Role,
@@ -491,10 +691,15 @@ impl Reader<'_> {
         content: Content,
         sink: &mut dyn Sink,
     ) -> Result<()> {
+        ensure!(
+            self.emitted < MAX_MESSAGES_PER_SESSION,
+            "session limit: too many messages"
+        );
         let id = at.id.map(|id| match block {
             0 => id.to_string(),
             n => format!("{id}#{n}"),
         });
+        self.emitted += 1;
         sink.message(Message {
             id,
             position: (self.file, at.line, block),
@@ -537,7 +742,7 @@ impl Reader<'_> {
     }
 
     /// Text in a user record: a prompt, a command, or something injected.
-    fn user_text(&self, at: &At, block: usize, text: &str, sink: &mut dyn Sink) -> Result<()> {
+    fn user_text(&mut self, at: &At, block: usize, text: &str, sink: &mut dyn Sink) -> Result<()> {
         let text = strip_reminders(text);
         if text.is_empty()
             || text.starts_with("<local-command-stdout>")
@@ -579,7 +784,7 @@ impl Reader<'_> {
     }
 
     fn tool_result(
-        &self,
+        &mut self,
         at: &At,
         block: usize,
         result: &Value,
@@ -962,16 +1167,75 @@ mod tests {
     }
 
     #[test]
-    fn broken_lines_are_counted_and_the_unfinished_one_waits() {
+    fn a_broken_line_is_counted_and_an_unfinished_last_line_defers() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s1.jsonl");
         let good = user("u1", None, json!("kept")).to_string();
         fs::write(&path, format!("{good}\n{{broken\n\n{{\"type\": \"us")).unwrap();
         let sessions = ClaudeCode.list(&[path]).unwrap();
         let mut sink = Collect::default();
+        // The unterminated tail may still be being written: nothing is
+        // published from it, the whole load is deferred.
+        let error = ClaudeCode.load(&sessions[0], &mut sink).unwrap_err();
+        assert!(error.to_string().contains("unfinished"), "{error}");
+    }
+
+    #[test]
+    fn a_broken_complete_line_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s1.jsonl");
+        let good = user("u1", None, json!("kept")).to_string();
+        fs::write(&path, format!("{good}\n{{broken\n")).unwrap();
+        let sessions = ClaudeCode.list(&[path]).unwrap();
+        let mut sink = Collect::default();
         let loaded = ClaudeCode.load(&sessions[0], &mut sink).unwrap();
         assert_eq!(sink.messages.len(), 1);
         assert_eq!(loaded.skipped, 1);
         assert_eq!(loaded.skipped_at.as_deref(), Some("line 2"));
+    }
+
+    #[test]
+    fn a_symlinked_source_is_never_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s1.jsonl");
+        fs::write(&path, "{}\n").unwrap();
+        let link = dir.path().join("s2.jsonl");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let sessions = ClaudeCode.list(&[link]).unwrap();
+        assert!(sessions.is_empty(), "a link is not a source: {sessions:?}");
+        assert!(open_stable(&link).is_err());
+    }
+
+    #[test]
+    fn an_oversized_line_is_drained_and_skipped() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s1.jsonl");
+        let good = user("u1", None, json!("kept")).to_string();
+        let huge = "x".repeat((MAX_RECORD + 1024) as usize);
+        fs::write(&path, format!("{huge}\n{good}\n")).unwrap();
+        let sessions = ClaudeCode.list(&[path]).unwrap();
+        let mut sink = Collect::default();
+        let loaded = ClaudeCode.load(&sessions[0], &mut sink).unwrap();
+        assert_eq!(sink.messages.len(), 1, "the next line is still read");
+        assert_eq!(loaded.skipped, 1);
+    }
+
+    #[test]
+    fn json_limits_reject_deep_wide_and_many_block_records() {
+        let mut deep = json!("leaf");
+        for _ in 0..MAX_JSON_DEPTH + 2 {
+            deep = json!([deep]);
+        }
+        assert!(!within_limits(&deep));
+
+        let wide = json!({"data": vec![0; MAX_JSON_NODES + 1]});
+        assert!(!within_limits(&wide));
+
+        let many = json!({"content": vec![json!({"type": "text"}); MAX_BLOCKS_PER_RECORD + 1]});
+        assert!(!within_limits(&many));
+
+        assert!(within_limits(
+            &json!({"content": [{"type": "text", "text": "hi"}]})
+        ));
     }
 }
