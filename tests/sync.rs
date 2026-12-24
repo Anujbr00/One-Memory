@@ -658,13 +658,14 @@ fn status_reports_redaction_counts_by_category() {
     );
     home.ok(&["sync"]);
     assert!(!home.data_contains(&token), "the token is not stored");
+    // Two stored places held it: the message and the title derived from it.
     let status = home.ok(&["status"]);
-    assert!(status.contains("redacted  1 (token 1)"), "{status}");
+    assert!(status.contains("redacted  2 (token 2)"), "{status}");
 
     // An unchanged session is not re-read, so nothing is counted twice.
     home.ok(&["sync"]);
     let status = home.ok(&["status"]);
-    assert!(status.contains("redacted  1 (token 1)"), "{status}");
+    assert!(status.contains("redacted  2 (token 2)"), "{status}");
 }
 
 #[test]
