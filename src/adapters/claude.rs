@@ -15,12 +15,14 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, BufReader, Read};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::{Action, Adapter, Content, FileTouch, Kind, Loaded, Message, Role, SessionRef, Sink};
+use crate::budget::{MAX_TEMP_BYTES_PER_SESSION, TempBytes};
 use crate::time;
 
 /// Longer lines are drained in bounded chunks, skipped and counted (C15).
@@ -101,14 +103,18 @@ impl Adapter for ClaudeCode {
         Ok(sessions.into_values().collect())
     }
 
-    fn load(&self, session: &SessionRef, sink: &mut dyn Sink) -> Result<Loaded> {
+    fn load(&self, session: &SessionRef, sink: &mut dyn Sink, deadline: Instant) -> Result<Loaded> {
+        // Temporary bytes for this session (both passes of every file) are
+        // charged against the per-session budget; crossing it withholds.
+        let mut temp = TempBytes::new(MAX_TEMP_BYTES_PER_SESSION);
         // Every file is scanned, reporting its directories, before the first
         // message of any of them.
-        let scans = session
-            .files
-            .iter()
-            .map(|path| Scan::read(path, sink))
-            .collect::<Result<Vec<_>>>()?;
+        let mut scans = Vec::with_capacity(session.files.len());
+        for path in &session.files {
+            let scan = Scan::read(path, sink, deadline)?;
+            temp.charge(scan.bytes)?;
+            scans.push(scan);
+        }
         let mut loaded = Loaded {
             title: title(&scans),
             ..Loaded::default()
@@ -121,7 +127,10 @@ impl Adapter for ClaudeCode {
                 steering: scan.steering.clone(),
                 emitted: 0,
             };
-            let stats = for_each_record(path, |line, record| reader.record(line, &record, sink))?;
+            let stats = for_each_record(path, deadline, |line, record| {
+                reader.record(line, &record, sink)
+            })?;
+            temp.charge(stats.bytes)?;
             // Both passes must have accepted exactly the same bytes (C16).
             ensure!(
                 stats.last_complete,
@@ -346,6 +355,7 @@ struct ReadStats {
 /// included; the file is rechecked after EOF.
 fn for_each_record(
     path: &Path,
+    deadline: Instant,
     mut each: impl FnMut(u64, Value) -> Result<()>,
 ) -> Result<ReadStats> {
     let (file, before) = open_stable(path)?;
@@ -373,9 +383,19 @@ fn for_each_record(
             number <= MAX_LINES_PER_FILE,
             "source file limit: too many lines"
         );
+        if number % 1024 == 0 {
+            ensure!(
+                Instant::now() < deadline,
+                "source file limit: read deadline exceeded"
+            );
+        }
         let complete = buffer.ends_with(b"\n");
         last_complete = complete;
         if !complete && buffer.len() as u64 > MAX_RECORD {
+            ensure!(
+                Instant::now() < deadline,
+                "source file limit: read deadline exceeded"
+            );
             let drained = drain_line(&mut reader, &mut hasher, path)?;
             bytes += drained;
             ensure!(bytes <= MAX_FILE_BYTES, "source file limit: too large");
@@ -430,10 +450,10 @@ struct Entry {
 }
 
 impl Scan {
-    fn read(path: &Path, sink: &mut dyn Sink) -> Result<Scan> {
+    fn read(path: &Path, sink: &mut dyn Sink, deadline: Instant) -> Result<Scan> {
         let mut scan = Scan::default();
         let mut entries = Vec::new();
-        let stats = for_each_record(path, |_, record| {
+        let stats = for_each_record(path, deadline, |_, record| {
             if let Some(cwd) = record["cwd"].as_str()
                 && !scan.cwds.contains(cwd)
             {
@@ -969,7 +989,13 @@ mod tests {
         fs::write(&path, text).unwrap();
         let sessions = ClaudeCode.list(&[path]).unwrap();
         let mut sink = Collect::default();
-        let loaded = ClaudeCode.load(&sessions[0], &mut sink).unwrap();
+        let loaded = ClaudeCode
+            .load(
+                &sessions[0],
+                &mut sink,
+                Instant::now() + std::time::Duration::from_secs(60),
+            )
+            .unwrap();
         (sink, loaded)
     }
 
@@ -1159,7 +1185,13 @@ mod tests {
         fs::write(&path, format!("{{\"a\": \"{huge}\"}}\n{good}\n")).unwrap();
         let sessions = ClaudeCode.list(&[path]).unwrap();
         let mut sink = Collect::default();
-        let loaded = ClaudeCode.load(&sessions[0], &mut sink).unwrap();
+        let loaded = ClaudeCode
+            .load(
+                &sessions[0],
+                &mut sink,
+                Instant::now() + std::time::Duration::from_secs(60),
+            )
+            .unwrap();
         assert_eq!(sink.messages.len(), 1);
         assert_eq!(loaded.skipped, 1);
         assert_eq!(loaded.skipped_at.as_deref(), Some("line 1"));
@@ -1188,7 +1220,13 @@ mod tests {
         let mut sink = Collect::default();
         // The unterminated tail may still be being written: nothing is
         // published from it, the whole load is deferred.
-        let error = ClaudeCode.load(&sessions[0], &mut sink).unwrap_err();
+        let error = ClaudeCode
+            .load(
+                &sessions[0],
+                &mut sink,
+                Instant::now() + std::time::Duration::from_secs(60),
+            )
+            .unwrap_err();
         assert!(error.to_string().contains("unfinished"), "{error}");
     }
 
@@ -1200,7 +1238,13 @@ mod tests {
         fs::write(&path, format!("{good}\n{{broken\n")).unwrap();
         let sessions = ClaudeCode.list(&[path]).unwrap();
         let mut sink = Collect::default();
-        let loaded = ClaudeCode.load(&sessions[0], &mut sink).unwrap();
+        let loaded = ClaudeCode
+            .load(
+                &sessions[0],
+                &mut sink,
+                Instant::now() + std::time::Duration::from_secs(60),
+            )
+            .unwrap();
         assert_eq!(sink.messages.len(), 1);
         assert_eq!(loaded.skipped, 1);
         assert_eq!(loaded.skipped_at.as_deref(), Some("line 2"));
@@ -1227,7 +1271,13 @@ mod tests {
         fs::write(&path, format!("{huge}\n{good}\n")).unwrap();
         let sessions = ClaudeCode.list(&[path]).unwrap();
         let mut sink = Collect::default();
-        let loaded = ClaudeCode.load(&sessions[0], &mut sink).unwrap();
+        let loaded = ClaudeCode
+            .load(
+                &sessions[0],
+                &mut sink,
+                Instant::now() + std::time::Duration::from_secs(60),
+            )
+            .unwrap();
         assert_eq!(sink.messages.len(), 1, "the next line is still read");
         assert_eq!(loaded.skipped, 1);
     }

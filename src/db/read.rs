@@ -3,6 +3,7 @@
 //! here, and callers report the withheld list alongside every result.
 
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use rusqlite::{OptionalExtension, params};
@@ -34,6 +35,16 @@ pub struct MessageRow {
 }
 
 impl Store {
+    /// Bounds the next queries on this connection to `budget` (5 s for
+    /// search/read, plan limits): a progress handler aborts a query that
+    /// runs past it, so a huge store cannot hang a reader.
+    pub(crate) fn arm_deadline(&self, budget: Duration) -> Result<()> {
+        let started = Instant::now();
+        self.conn
+            .set_progress_handler(1024, move |_| started.elapsed() < budget)?;
+        Ok(())
+    }
+
     /// Messages matching every word of `query`, best first. A word matches
     /// the exact token in the body or a part of an identifier (amended C10);
     /// body matches rank above parts-only ones. Withheld sessions — the
@@ -44,6 +55,7 @@ impl Store {
         query: &str,
         limit: usize,
     ) -> Result<(Vec<SearchHit>, usize)> {
+        self.arm_deadline(crate::budget::SEARCH_DEADLINE)?;
         let terms: Vec<&str> = query.split_whitespace().collect();
         if terms.is_empty() {
             return Ok((Vec::new(), 0));
@@ -113,6 +125,7 @@ impl Store {
 
     /// Visible sessions, newest first: `sessions()` minus the withheld set.
     pub fn recent(&self, epoch: &str, limit: usize) -> Result<Vec<SessionInfo>> {
+        self.arm_deadline(crate::budget::SEARCH_DEADLINE)?;
         let hidden: HashSet<(String, String)> = self
             .withheld(epoch)?
             .into_iter()
@@ -139,6 +152,7 @@ impl Store {
         offset: usize,
         limit: usize,
     ) -> Result<Option<(Vec<MessageRow>, usize)>> {
+        self.arm_deadline(crate::budget::SEARCH_DEADLINE)?;
         let session_id: Option<i64> = self
             .conn
             .query_row(

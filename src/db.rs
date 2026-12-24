@@ -50,6 +50,7 @@ pub fn policy_epoch(redaction_version: &str, store_tool_output: bool) -> String 
 pub struct Store {
     conn: Connection,
     wal: PathBuf,
+    database: PathBuf,
 }
 
 #[derive(Debug, Default, PartialEq)]
@@ -153,6 +154,7 @@ impl Store {
         Ok(Store {
             conn,
             wal: wal.into(),
+            database: path.to_path_buf(),
         })
     }
 
@@ -170,7 +172,13 @@ impl Store {
         Ok(Store {
             conn,
             wal: wal_sibling(path),
+            database: path.to_path_buf(),
         })
+    }
+
+    /// The database file this store is open on.
+    pub fn path(&self) -> &Path {
+        &self.database
     }
 
     pub fn schema_version(&self) -> Result<i64> {
@@ -374,6 +382,7 @@ impl Store {
         if self.schema_version()? < 3 {
             return Ok(Vec::new());
         }
+        self.arm_deadline(crate::budget::SEARCH_DEADLINE)?;
         let mut out: Vec<WithheldSession> = Vec::new();
         let mut known: HashSet<(String, String)> = HashSet::new();
         {

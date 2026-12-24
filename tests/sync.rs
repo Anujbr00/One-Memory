@@ -1287,6 +1287,34 @@ fn final_scan_covers_stored_rows_on_the_way_out() {
 }
 
 #[test]
+fn sync_stops_below_the_free_space_floor() {
+    let home = Home::new();
+    let app = home.project("app");
+    home.session(&app, "aaaa1111", &[user("u1", None, &app, "waiting work")]);
+
+    // The floor is set past anything this filesystem could ever have free:
+    // the sync must stop safely, load nothing, and say why.
+    let out = home
+        .command(&["sync"])
+        .env("MEMORYD_MIN_FREE_BYTES", u64::MAX.to_string())
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains("stopped"), "{text}");
+    assert!(text.contains("free space"), "{text}");
+    assert_eq!(home.counts().sessions, 0);
+
+    // With the floor back to normal, the same sync loads it.
+    home.ok(&["sync"]);
+    assert_eq!(home.counts().sessions, 1);
+}
+
+#[test]
 fn rewound_messages_are_kept_and_marked() {
     let home = Home::new();
     let app = home.project("app");
