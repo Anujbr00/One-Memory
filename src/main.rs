@@ -192,7 +192,7 @@ fn status(out: &mut impl Write, config_file: &Path, registry_file: &Path) -> Res
         Some(dir) => lock::acquire_shared_if_present(dir, Duration::from_secs(5))?,
         None => None,
     };
-    let store = match Store::open_readonly(&database) {
+    let mut store = match Store::open_readonly(&database) {
         Ok(store) => store,
         Err(e) => {
             writeln!(
@@ -375,7 +375,7 @@ fn search(out: &mut impl Write, config_file: &Path, args: &SearchArgs) -> Result
         database.parent().context("the database has no folder")?,
         Duration::from_secs(5),
     )?;
-    let store = Store::open_readonly(&database)?;
+    let mut store = Store::open_readonly(&database)?;
     let version = store.schema_version()?;
     ensure!(
         version >= 3,
