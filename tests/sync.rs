@@ -700,6 +700,52 @@ fn forget_purges_everything_and_nothing_comes_back() {
 }
 
 #[test]
+fn forget_rechecks_the_preview_after_the_prompt() {
+    use std::io::Read;
+
+    let home = Home::new();
+    let app = home.project("app");
+    home.session(&app, "aaaa1111", &[user("u1", None, &app, "precious work")]);
+    home.ok(&["sync"]);
+
+    // Start a forget and wait until it is asking. No lock is held at the
+    // prompt, so a sync meanwhile must not deadlock — and must invalidate
+    // the preview, because it changes the store generation.
+    let mut child = home
+        .command(&["forget", "aaaa1111"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+    let mut seen = String::new();
+    let mut byte = [0u8; 1];
+    while !seen.contains("Delete 1 session?") {
+        assert_eq!(
+            stdout.read(&mut byte).unwrap(),
+            1,
+            "forget ended early: {seen}"
+        );
+        seen.push_str(std::str::from_utf8(&byte).unwrap());
+    }
+    home.session(&app, "cccc9999", &[user("v1", None, &app, "new session")]);
+    home.ok(&["sync"]);
+
+    child.stdin.as_mut().unwrap().write_all(b"y\n").unwrap();
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success(), "the stale preview must be refused");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("changed since the preview"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(home.counts().sessions, 2, "nothing was deleted");
+    assert!(home.data_contains("precious"));
+}
+
+#[test]
 fn a_kept_fork_keeps_its_copies() {
     let home = Home::new();
     let app = home.project("app");
