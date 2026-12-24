@@ -824,7 +824,7 @@ fn reads_in_another_process_write_nothing_while_a_writer_holds_the_lock() {
     let marker = home.path().join("lock-held");
     let mut holder = Command::new("flock")
         .args(["-x", lock_file.to_str().unwrap(), "sh", "-c"])
-        .arg(format!("touch {}; exec sleep 60", marker.display()))
+        .arg(format!("touch {}; exec sleep 10", marker.display()))
         .spawn()
         .expect("the flock utility (util-linux) is required for this test");
     for _ in 0..100 {
@@ -845,7 +845,9 @@ fn reads_in_another_process_write_nothing_while_a_writer_holds_the_lock() {
     );
     assert_eq!(listing(), before, "the blocked read wrote nothing");
 
-    holder.kill().unwrap();
+    // Let the holder finish on its own: killing the flock wrapper would
+    // leave its child holding the lock. Its 10 seconds outlast the blocked
+    // read above (which gives up after 5).
     holder.wait().unwrap();
 
     // Unblocked, the same read succeeds and still writes nothing.
