@@ -63,6 +63,9 @@ struct SearchArgs {
     /// Include tool calls and tool results (hidden by default)
     #[arg(long)]
     include_tools: bool,
+    /// Include system rows such as task notifications (hidden by default)
+    #[arg(long)]
+    include_system: bool,
 }
 
 #[derive(Args)]
@@ -230,7 +233,7 @@ fn status(out: &mut impl Write, config_file: &Path, registry_file: &Path) -> Res
             .iter()
             .map(|(name, hits)| format!("{name} {hits}"))
             .collect();
-        writeln!(out, "redacted  {total} ({})", parts.join(", "))?;
+        writeln!(out, "redacted  {total} lifetime ({})", parts.join(", "))?;
     }
     if store.purge_pending()? {
         writeln!(
@@ -386,6 +389,7 @@ fn search(out: &mut impl Write, config_file: &Path, args: &SearchArgs) -> Result
     let options = SearchOptions {
         include_undone: args.include_undone,
         include_tools: args.include_tools,
+        include_system: args.include_system,
     };
     let (hits, _total) = store.search(&epoch, &query, args.limit.clamp(1, 100), options)?;
     if hits.is_empty() {
@@ -704,7 +708,7 @@ fn show(
 
 fn describe(session: &SessionInfo) -> String {
     format!(
-        "{}:{}  {}  {}  {} ({})",
+        "{}:{}  {}  {}  title: {} ({})",
         session.tool,
         session.external_id,
         session.started_at.map_or_else(|| "?".into(), time::date),

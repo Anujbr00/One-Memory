@@ -40,12 +40,15 @@ pub struct MessageRow {
 }
 
 /// What a search may see beyond plain visible text (plan 2B): messages the
-/// user rewound past (`undone`) and tool calls/results are hidden unless
-/// the caller explicitly asks for them (M6).
+/// user rewound past (`undone`), tool calls/results, and system rows (task
+/// notifications, compact summaries) are hidden unless the caller
+/// explicitly asks for them (M6), so default search sees user and
+/// assistant text only.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SearchOptions {
     pub include_undone: bool,
     pub include_tools: bool,
+    pub include_system: bool,
 }
 
 impl Store {
@@ -86,7 +89,8 @@ impl Store {
                AND NOT EXISTS (SELECT 1 FROM quarantine q
                                WHERE q.tool = s.tool
                                  AND q.session_external_id = s.external_id)";
-        // Message-level visibility (M6): undone and tool rows are opt-in.
+        // Message-level visibility (M6): undone, tool and system rows are
+        // opt-in, so the default is user and assistant text only.
         let mut message_visible = String::new();
         if !options.include_undone {
             message_visible.push_str(" AND m.undone = 0");
@@ -94,6 +98,9 @@ impl Store {
         if !options.include_tools {
             message_visible
                 .push_str(" AND m.kind NOT IN ('tool_result', 'tool_call') AND m.role <> 'tool'");
+        }
+        if !options.include_system {
+            message_visible.push_str(" AND m.role <> 'system'");
         }
         let total: i64 = self.conn.query_row(
             &format!(

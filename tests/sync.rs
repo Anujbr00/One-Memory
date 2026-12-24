@@ -733,12 +733,28 @@ fn status_reports_redaction_counts_by_category() {
     assert!(!home.data_contains(&token), "the token is not stored");
     // Two stored places held it: the message and the title derived from it.
     let status = home.ok(&["status"]);
-    assert!(status.contains("redacted  2 (token 2)"), "{status}");
+    assert!(
+        status.contains("redacted  2 lifetime (token 2)"),
+        "{status}"
+    );
 
     // An unchanged session is not re-read, so nothing is counted twice.
     home.ok(&["sync"]);
     let status = home.ok(&["status"]);
-    assert!(status.contains("redacted  2 (token 2)"), "{status}");
+    assert!(
+        status.contains("redacted  2 lifetime (token 2)"),
+        "{status}"
+    );
+
+    // The totals are lifetime counts of redactions performed, so
+    // forgetting the session does not bring them down.
+    home.ok(&["forget", "--yes", "88880001"]);
+    let status = home.ok(&["status"]);
+    assert!(status.contains("sessions  0"), "{status}");
+    assert!(
+        status.contains("redacted  2 lifetime (token 2)"),
+        "{status}"
+    );
 }
 
 #[test]
@@ -1417,6 +1433,10 @@ fn cli_lines_are_final_scanned_whole() {
     let listed = home.ok(&["forget"]);
     assert!(!listed.contains(&secret), "title leaked: {listed}");
     assert!(listed.contains("[redacted]"), "{listed}");
+    assert!(
+        listed.contains("title: look [redacted] here"),
+        "title field is labelled: {listed}"
+    );
 
     // A legacy session id holding a secret: the search line must not print it.
     let conn = Connection::open(home.database()).unwrap();
@@ -1677,8 +1697,9 @@ fn rewound_messages_are_kept_and_marked() {
 }
 
 #[test]
-fn search_hides_rewound_and_tool_messages_by_default() {
-    // M6: undone and tool rows are stored but stay out of search until asked.
+fn search_hides_rewound_tool_and_system_messages_by_default() {
+    // M6: undone, tool and system rows are stored but stay out of search
+    // until asked; the default sees user and assistant text only.
     let home = Home::new();
     let app = home.project("app");
     // Tool output is stored in this test, so its search visibility is tested.
@@ -1699,12 +1720,23 @@ fn search_hides_rewound_and_tool_messages_by_default() {
                 json!({"command": "run toolcallword"}),
             ),
             tool_result("r1", "a2", &app, "toolresultword output"),
+            user(
+                "u4",
+                Some("r1"),
+                &app,
+                "<task-notification>systemword finished at /tmp/out.txt</task-notification>",
+            ),
         ],
     );
     home.ok(&["sync"]);
     assert_eq!(
         home.query("SELECT count(*) FROM messages WHERE undone = 1"),
         1
+    );
+    assert_eq!(
+        home.query("SELECT count(*) FROM messages WHERE role = 'system'"),
+        1,
+        "the task notification is stored as a system row"
     );
 
     for word in ["rewoundword", "toolcallword", "toolresultword"] {
@@ -1730,6 +1762,20 @@ fn search_hides_rewound_and_tool_messages_by_default() {
         home.ok(&["search", "--include-tools", "rewoundword"])
             .contains("no matches"),
         "tools alone do not surface rewound text"
+    );
+    assert!(
+        home.ok(&["search", "systemword"]).contains("no matches"),
+        "system rows are hidden by default"
+    );
+    assert!(
+        home.ok(&["search", "--include-tools", "systemword"])
+            .contains("no matches"),
+        "tools alone do not surface system rows"
+    );
+    assert!(
+        home.ok(&["search", "--include-system", "systemword"])
+            .contains("abab1212"),
+        "system rows return on --include-system"
     );
 
     // The MCP search tool takes the same explicit options.
@@ -1759,6 +1805,25 @@ fn search_hides_rewound_and_tool_messages_by_default() {
         1,
         "{tools}"
     );
+    let system_hidden = search(5, json!({"query": "systemword"}));
+    assert!(
+        payload_of(&system_hidden)["results"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "system rows hidden by default over MCP: {system_hidden}"
+    );
+    let shown_system = search(6, json!({"query": "systemword", "include_system": true}));
+    let shown_system = payload_of(&shown_system);
+    assert_eq!(
+        shown_system["results"].as_array().unwrap().len(),
+        1,
+        "{shown_system}"
+    );
+    assert_eq!(
+        shown_system["results"][0]["role"], "system",
+        "{shown_system}"
+    );
     serve.finish();
 }
 
@@ -1786,6 +1851,10 @@ fn forget_purges_everything_and_nothing_comes_back() {
     // Without --yes, nothing answering means no.
     let asked = home.ok(&["forget", "aaaa"]);
     assert!(asked.contains("Delete 2 sessions?"), "{asked}");
+    assert!(
+        asked.contains("title: zebracorn"),
+        "title is labelled: {asked}"
+    );
     assert!(asked.contains("ffff6666"), "lists the fork: {asked}");
     assert!(asked.contains("Nothing was deleted."), "{asked}");
     assert_eq!(home.counts().sessions, 4);
