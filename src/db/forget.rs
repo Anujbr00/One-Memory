@@ -4,8 +4,9 @@
 
 use std::collections::HashSet;
 use std::fs;
+use std::time::{Duration, Instant};
 
-use anyhow::{Result, ensure};
+use anyhow::Result;
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::{Store, bump_generation, set_state, tombstone};
@@ -30,7 +31,16 @@ pub struct SessionInfo {
 pub struct Forgotten {
     pub sessions: usize,
     pub messages: i64,
+    /// True when a reader's snapshot kept deleted text in the store files:
+    /// the deletion is committed, but the bytes stay until a later purge
+    /// (the next sync) can truncate the log. `status` shows it meanwhile.
+    pub purge_pending: bool,
 }
+
+/// How long a purge waits for a busy reader to finish its read before
+/// leaving the bytes for the next sync. A `serve` between calls holds no
+/// read, so the first attempt already purges everything.
+const PURGE_WAIT: Duration = Duration::from_secs(3);
 
 /// `rows` and every subagent below them.
 pub fn with_subagents(all: &[SessionInfo], rows: &[i64]) -> Vec<i64> {
@@ -187,8 +197,12 @@ impl Store {
         )?;
         set_state(&tx, "purge_pending", "1")?;
         tx.commit()?;
-        self.purge()?;
-        Ok(Forgotten { sessions, messages })
+        let purge_pending = !self.purge()?;
+        Ok(Forgotten {
+            sessions,
+            messages,
+            purge_pending,
+        })
     }
 
     /// Whether deleted text may still be in the database files.
@@ -201,23 +215,34 @@ impl Store {
     /// WAL is truncated and checked empty. No automatic `VACUUM` (C9): the
     /// byte-scan tests prove forgotten text is gone from the database, FTS
     /// and WAL files without rewriting the whole database.
-    pub fn purge(&mut self) -> Result<()> {
+    ///
+    /// Returns whether the purge completed. While a reader holds a snapshot
+    /// taken before the deletion, the log cannot be truncated past it, so
+    /// the pre-deletion pages stay in the database file (and any frames
+    /// still in the WAL) until the reader lets go; the purge then returns
+    /// `false` with `purge_pending` still set, for the next sync to finish.
+    /// A brief read is waited out here, so purge usually completes at once.
+    pub fn purge(&mut self) -> Result<bool> {
         self.conn.execute_batch(
             "INSERT INTO messages_fts (messages_fts) VALUES ('optimize');
              INSERT INTO memory_fts (memory_fts) VALUES ('optimize');",
         )?;
-        let busy: i64 = self
-            .conn
-            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
-        let left = fs::metadata(&self.wal).map_or(0, |meta| meta.len());
-        ensure!(
-            busy == 0 && left == 0,
-            "another process is reading the database, so its log may still hold deleted text; \
-             close it and run `memoryd sync` to finish"
-        );
-        self.conn
-            .execute("DELETE FROM state WHERE key = 'purge_pending'", [])?;
-        Ok(())
+        let deadline = Instant::now() + PURGE_WAIT;
+        loop {
+            let busy: i64 = self
+                .conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+            let left = fs::metadata(&self.wal).map_or(0, |meta| meta.len());
+            if busy == 0 && left == 0 {
+                self.conn
+                    .execute("DELETE FROM state WHERE key = 'purge_pending'", [])?;
+                return Ok(true);
+            }
+            if Instant::now() >= deadline {
+                return Ok(false);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 }
 
