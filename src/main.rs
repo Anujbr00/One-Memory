@@ -321,8 +321,12 @@ fn run_sync(out: &mut impl Write, config_file: &Path, registry_file: &Path) -> R
             plural(report.stored_excluded, "session")
         )?;
     }
-    if let Some(error) = report.purge_error {
-        bail!(error);
+    if report.purge_pending {
+        writeln!(
+            out,
+            "purge     pending; deleted text is still in the store files. Close the \
+             readers and run `memoryd sync` to finish; `memoryd status` shows it until then"
+        )?;
     }
     Ok(())
 }
@@ -543,6 +547,14 @@ fn forget(out: &mut impl Write, config_file: &Path, args: &Forget) -> Result<()>
         plural(done.sessions, "session"),
         plural(done.messages, "message")
     )?;
+    if done.purge_pending {
+        writeln!(
+            out,
+            "purge     pending; the sessions are deleted, but a running reader keeps \
+             its snapshot, so their text may still be in the store files until it \
+             closes. Run `memoryd sync` to finish; `memoryd status` shows it until then"
+        )?;
+    }
     if preview_copies > 0 && !delete_copies {
         writeln!(
             out,

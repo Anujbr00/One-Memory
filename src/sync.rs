@@ -50,8 +50,9 @@ pub struct Report {
     pub unread: Vec<String>,
     /// Stored sessions from projects that are now excluded.
     pub stored_excluded: usize,
-    /// Why deleted text couldn't be purged yet.
-    pub purge_error: Option<String>,
+    /// Deleted text is still in the store files because a reader held the
+    /// log; the next sync finishes it. See `Store::purge`.
+    pub purge_pending: bool,
 }
 
 /// Remembers the variables that source folders depend on, so that a sync
@@ -105,7 +106,7 @@ pub fn run(
         report.redacted = store.redact_again(&redactor, config.privacy.store_tool_output)?;
     }
     if store.purge_pending()? {
-        report.purge_error = store.purge().err().map(|e| format!("{e:#}"));
+        report.purge_pending = !store.purge()?;
     }
 
     let loader = Loader {

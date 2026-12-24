@@ -127,6 +127,24 @@ impl Home {
             || self.rows().to_ascii_lowercase().contains(&needle)
     }
 
+    /// Names of the store files whose raw bytes contain `text`, without
+    /// opening the database (which could move text between files first).
+    /// This is where forgotten text is verified to be, or not be.
+    fn files_containing(&self, text: &str) -> Vec<String> {
+        let needle = text.to_ascii_lowercase();
+        let mut found = Vec::new();
+        for entry in fs::read_dir(self.data()).unwrap() {
+            let entry = entry.unwrap();
+            let mut bytes = fs::read(entry.path()).unwrap_or_default();
+            bytes.make_ascii_lowercase();
+            if bytes.windows(needle.len()).any(|w| w == needle.as_bytes()) {
+                found.push(entry.file_name().to_string_lossy().into_owned());
+            }
+        }
+        found.sort();
+        found
+    }
+
     /// Every value in every table, and every word in the message index.
     fn rows(&self) -> String {
         let conn = Connection::open(self.database()).unwrap();
@@ -1165,15 +1183,20 @@ fn forget_while_serve_is_running() {
     let found = serve.search(2, "preciousword");
     assert_eq!(payload_of(&found)["results"].as_array().unwrap().len(), 1);
 
-    // Deleting under a running reader: forget succeeds (its WAL purge may
-    // stay pending while the reader holds the log), and serve's next calls
-    // see the session gone.
+    // Deleting under a running serve: between calls it holds no snapshot,
+    // so the purge completes at once. The text must be gone from every
+    // store file — database, WAL and shm alike — while serve is still up.
     let forgotten = home.run(&["forget", "--yes", "aaaa1111"]);
+    let forgotten = String::from_utf8_lossy(&forgotten.stdout).into_owned();
+    assert!(forgotten.contains("Deleted 1 session"), "{forgotten}");
+    assert!(!forgotten.contains("purge"), "{forgotten}");
     assert!(
-        forgotten.status.success(),
-        "{}",
-        String::from_utf8_lossy(&forgotten.stderr)
+        home.files_containing("preciousword").is_empty(),
+        "text left in {:?}",
+        home.files_containing("preciousword")
     );
+    let status = home.ok(&["status"]);
+    assert!(!status.contains("purge"), "{status}");
     let gone = serve.search(3, "preciousword");
     assert!(
         payload_of(&gone)["results"].as_array().unwrap().is_empty(),
@@ -1524,13 +1547,32 @@ fn a_reader_holding_the_log_delays_the_purge() {
         .unwrap();
     assert_eq!(count, 4);
 
+    // The deletion commits, but the reader's snapshot blocks the truncate:
+    // forget says so instead of failing, and status keeps showing it.
     let forget = home.run(&["forget", "bbbb", "--yes"]);
-    assert!(!forget.status.success(), "the log still holds the text");
+    assert!(
+        forget.status.success(),
+        "{}",
+        String::from_utf8_lossy(&forget.stderr)
+    );
+    let out = String::from_utf8_lossy(&forget.stdout).into_owned();
+    assert!(out.contains("Deleted 1 session"), "{out}");
+    assert!(out.contains("purge     pending"), "{out}");
     let status = home.ok(&["status"]);
     assert!(status.contains("purge     pending"), "{status}");
 
+    // Where the text is: in the not-yet-checkpointed pages or the log, but
+    // never in the -shm wal-index (page numbers and hashes, no text).
+    let holding = home.files_containing("narwhal");
+    assert!(!holding.is_empty(), "pending text is somewhere on disk");
+    assert!(
+        holding.iter().all(|name| !name.ends_with("-shm")),
+        "text in the shm index: {holding:?}"
+    );
+
     drop(reader);
     home.ok(&["sync"]);
+    assert!(home.files_containing("narwhal").is_empty());
     assert!(!home.data_contains("narwhal"));
     assert!(!home.ok(&["status"]).contains("purge"));
 }
