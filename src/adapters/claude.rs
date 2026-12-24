@@ -1284,13 +1284,14 @@ mod tests {
         fs::write(&path, "{}\n").unwrap();
         let link = dir.path().join("s2.jsonl");
         std::os::unix::fs::symlink(&path, &link).unwrap();
-        let listed = ClaudeCode.list(std::slice::from_ref(&link)).unwrap();
-        let sessions = listed.sessions;
+        let Listed {
+            sessions, skipped, ..
+        } = ClaudeCode.list(std::slice::from_ref(&link)).unwrap();
         assert!(sessions.is_empty(), "a link is not a source: {sessions:?}");
         // Skipped, but loudly: the session it names, with the reason (H1/M2).
-        assert_eq!(listed.skipped.len(), 1, "{listed:?}");
-        assert_eq!(listed.skipped[0].external_id.as_deref(), Some("s2"));
-        assert!(!listed.skipped[0].reason.is_empty());
+        assert_eq!(skipped.len(), 1, "{skipped:?}");
+        assert_eq!(skipped[0].external_id.as_deref(), Some("s2"));
+        assert!(!skipped[0].reason.is_empty());
         assert!(open_stable(&link).is_err());
     }
 

@@ -1735,7 +1735,7 @@ fn search_hides_rewound_and_tool_messages_by_default() {
     // The MCP search tool takes the same explicit options.
     let mut serve = Serve::spawn(&home);
     serve.initialize();
-    let search = |id: i64, arguments: Value| {
+    let mut search = |id: i64, arguments: Value| {
         serve.call(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
                    "params": {"name": "search", "arguments": arguments}}))
     };

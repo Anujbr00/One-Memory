@@ -507,7 +507,7 @@ fn search_hides_undone_and_tool_rows_unless_asked() {
             "{\"command\": \"toolcallword\"}",
         );
     }
-    let find =
+    let mut find =
         |query: &str, options: SearchOptions| store.search("e1", query, 10, options).unwrap();
     let plain = SearchOptions::default();
     for query in ["rewoundword", "toolresultword", "toolcallword"] {
