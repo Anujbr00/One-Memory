@@ -341,9 +341,8 @@ fn find(
                             if files.contains_key(&key) {
                                 continue;
                             }
-                            let size = fs::metadata(&key).map_or(0, |meta| {
-                                if meta.is_file() { meta.len() } else { 0 }
-                            });
+                            let size = fs::metadata(&key)
+                                .map_or(0, |meta| if meta.is_file() { meta.len() } else { 0 });
                             if !budget.try_charge(size) {
                                 break 'envs;
                             }
@@ -664,11 +663,9 @@ impl Writer<'_> {
             return Ok(());
         }
         let content = cap_stored_body(content);
-        let prompt = (block.role == Role::User && block.kind == Kind::Text)
-            .then(|| content.clone());
-        let tool_name = block
-            .tool_name
-            .map(|name| self.loader.redactor.text(&name));
+        let prompt =
+            (block.role == Role::User && block.kind == Kind::Text).then(|| content.clone());
+        let tool_name = block.tool_name.map(|name| self.loader.redactor.text(&name));
         let stored = self.session.message(NewMessage {
             external_id: block.external_id,
             role: block.role,

@@ -392,18 +392,28 @@ fn search_finds_identifier_parts_and_hides_withheld() {
 
     // Amended C10 at the store level: parts, exact tokens, and no stemming.
     for query in ["replace", "rows", "replace_rows", "http", "get"] {
-        let (hits, total) = store.search("e1", query, 10, SearchOptions::default()).unwrap();
+        let (hits, total) = store
+            .search("e1", query, 10, SearchOptions::default())
+            .unwrap();
         assert_eq!(hits.len(), 1, "{query}");
         assert_eq!(total, 1, "{query}");
         assert_eq!(hits[0].external_id, "x");
         assert!(hits[0].excerpt.contains("replace_rows"), "{query}");
     }
     assert!(
-        store.search("e1", "row", 10, SearchOptions::default()).unwrap().0.is_empty(),
+        store
+            .search("e1", "row", 10, SearchOptions::default())
+            .unwrap()
+            .0
+            .is_empty(),
         "no stemming"
     );
     assert_eq!(
-        store.search("other-epoch", "replace", 10, SearchOptions::default()).unwrap().0.len(),
+        store
+            .search("other-epoch", "replace", 10, SearchOptions::default())
+            .unwrap()
+            .0
+            .len(),
         0
     );
 
@@ -416,7 +426,13 @@ fn search_finds_identifier_parts_and_hides_withheld() {
             [],
         )
         .unwrap();
-    assert!(store.search("e1", "replace", 10, SearchOptions::default()).unwrap().0.is_empty());
+    assert!(
+        store
+            .search("e1", "replace", 10, SearchOptions::default())
+            .unwrap()
+            .0
+            .is_empty()
+    );
     assert!(store.recent("e1", 10).unwrap().is_empty());
     assert!(
         store
@@ -491,9 +507,8 @@ fn search_hides_undone_and_tool_rows_unless_asked() {
             "{\"command\": \"toolcallword\"}",
         );
     }
-    let find = |query: &str, options: SearchOptions| {
-        store.search("e1", query, 10, options).unwrap()
-    };
+    let find =
+        |query: &str, options: SearchOptions| store.search("e1", query, 10, options).unwrap();
     let plain = SearchOptions::default();
     for query in ["rewoundword", "toolresultword", "toolcallword"] {
         let (hits, total) = find(query, plain);
