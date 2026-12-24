@@ -44,8 +44,10 @@ if len(sys.argv) > 1 and sys.argv[1] == "clippy":
         for i in range(0, max(len(text), 1), 850):
             chunk = text[i : i + 850]
             print(f"::error{',' + where if where else ''}::{esc('CLIPPY chunk ' + str(i // 850) + ': ' + chunk)}")
-        if result.returncode != 0 and not text:
-            print("::error::CLIPPY::cargo clippy failed without diagnostics")
+    tail = (result.stderr or "")[-4000:] + "\n---STDOUTTAIL---\n" + (result.stdout or "")[-4000:]
+    for i in range(0, len(tail), 850):
+        chunk = tail[i : i + 850]
+        print(f"::error::{esc('CLIPPYRAW chunk ' + str(i // 850) + ' rc=' + str(result.returncode) + ': ' + chunk)}")
     sys.exit(result.returncode)
 
 result = subprocess.run(
