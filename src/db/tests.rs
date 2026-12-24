@@ -392,18 +392,18 @@ fn search_finds_identifier_parts_and_hides_withheld() {
 
     // Amended C10 at the store level: parts, exact tokens, and no stemming.
     for query in ["replace", "rows", "replace_rows", "http", "get"] {
-        let (hits, total) = store.search("e1", query, 10).unwrap();
+        let (hits, total) = store.search("e1", query, 10, SearchOptions::default()).unwrap();
         assert_eq!(hits.len(), 1, "{query}");
         assert_eq!(total, 1, "{query}");
         assert_eq!(hits[0].external_id, "x");
         assert!(hits[0].excerpt.contains("replace_rows"), "{query}");
     }
     assert!(
-        store.search("e1", "row", 10).unwrap().0.is_empty(),
+        store.search("e1", "row", 10, SearchOptions::default()).unwrap().0.is_empty(),
         "no stemming"
     );
     assert_eq!(
-        store.search("other-epoch", "replace", 10).unwrap().0.len(),
+        store.search("other-epoch", "replace", 10, SearchOptions::default()).unwrap().0.len(),
         0
     );
 
@@ -416,7 +416,7 @@ fn search_finds_identifier_parts_and_hides_withheld() {
             [],
         )
         .unwrap();
-    assert!(store.search("e1", "replace", 10).unwrap().0.is_empty());
+    assert!(store.search("e1", "replace", 10, SearchOptions::default()).unwrap().0.is_empty());
     assert!(store.recent("e1", 10).unwrap().is_empty());
     assert!(
         store
@@ -467,6 +467,61 @@ fn read_returns_messages_in_order_and_recent_is_newest_first() {
             .unwrap()
             .is_none()
     );
+}
+
+#[test]
+fn search_hides_undone_and_tool_rows_unless_asked() {
+    // M6: rewound (undone) messages and tool rows stay stored but are out
+    // of default search; each kind returns only on its explicit option.
+    let (_dir, mut store) = store();
+    {
+        let conn = &store.conn;
+        conn.execute("UPDATE sessions SET policy_epoch = 'e1' WHERE id = 1", [])
+            .unwrap();
+        add_message(conn, 0, "user", "text", "visibleword kept");
+        add_message(conn, 1, "user", "text", "rewoundword dropped");
+        conn.execute("UPDATE messages SET undone = 1 WHERE seq = 1", [])
+            .unwrap();
+        add_message(conn, 2, "tool", "tool_result", "toolresultword body");
+        add_message(
+            conn,
+            3,
+            "assistant",
+            "tool_call",
+            "{\"command\": \"toolcallword\"}",
+        );
+    }
+    let find = |query: &str, options: SearchOptions| {
+        store.search("e1", query, 10, options).unwrap()
+    };
+    let plain = SearchOptions::default();
+    for query in ["rewoundword", "toolresultword", "toolcallword"] {
+        let (hits, total) = find(query, plain);
+        assert!(hits.is_empty() && total == 0, "default hides {query}");
+    }
+    assert_eq!(find("visibleword", plain).1, 1);
+
+    let undone = SearchOptions {
+        include_undone: true,
+        ..Default::default()
+    };
+    assert_eq!(find("rewoundword", undone).1, 1);
+    assert_eq!(find("toolresultword", undone).1, 0, "still no tools");
+
+    let tools = SearchOptions {
+        include_tools: true,
+        ..Default::default()
+    };
+    assert_eq!(find("toolresultword", tools).1, 1);
+    assert_eq!(find("toolcallword", tools).1, 1);
+    assert_eq!(find("rewoundword", tools).1, 0, "still no undone");
+
+    let both = SearchOptions {
+        include_undone: true,
+        include_tools: true,
+    };
+    assert_eq!(find("rewoundword", both).1, 1);
+    assert_eq!(find("toolcallword", both).1, 1);
 }
 
 #[test]

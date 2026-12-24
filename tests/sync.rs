@@ -1567,6 +1567,85 @@ fn rewound_messages_are_kept_and_marked() {
 }
 
 #[test]
+fn search_hides_rewound_and_tool_messages_by_default() {
+    // M6: undone and tool rows are stored but stay out of search until asked.
+    let home = Home::new();
+    let app = home.project("app");
+    // Tool output is stored in this test, so its search visibility is tested.
+    home.config("[privacy]\nstore_tool_output = true\n");
+    home.session(
+        &app,
+        "abab1212",
+        &[
+            user("u1", None, &app, "start"),
+            assistant("a1", "u1", &app, "ready"),
+            user("u2", Some("a1"), &app, "rewoundword first try"),
+            user("u3", Some("a1"), &app, "second try"),
+            tool_call(
+                "a2",
+                "u3",
+                &app,
+                "Bash",
+                json!({"command": "run toolcallword"}),
+            ),
+            tool_result("r1", "a2", &app, "toolresultword output"),
+        ],
+    );
+    home.ok(&["sync"]);
+    assert_eq!(home.query("SELECT count(*) FROM messages WHERE undone = 1"), 1);
+
+    for word in ["rewoundword", "toolcallword", "toolresultword"] {
+        let out = home.ok(&["search", word]);
+        assert!(out.contains("no matches"), "{word} hidden by default: {out}");
+    }
+    assert!(
+        home.ok(&["search", "--include-undone", "rewoundword"]).contains("abab1212")
+    );
+    assert!(
+        home.ok(&["search", "--include-tools", "toolcallword"]).contains("abab1212")
+    );
+    assert!(
+        home.ok(&["search", "--include-tools", "toolresultword"]).contains("abab1212")
+    );
+    assert!(
+        home.ok(&["search", "--include-tools", "rewoundword"]).contains("no matches"),
+        "tools alone do not surface rewound text"
+    );
+
+    // The MCP search tool takes the same explicit options.
+    let mut serve = Serve::spawn(&home);
+    serve.initialize();
+    let search = |id: i64, arguments: Value| {
+        serve.call(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+                   "params": {"name": "search", "arguments": arguments}}))
+    };
+    let hidden = search(2, json!({"query": "rewoundword"}));
+    assert!(
+        payload_of(&hidden)["results"].as_array().unwrap().is_empty(),
+        "{hidden}"
+    );
+    let shown = search(
+        3,
+        json!({"query": "rewoundword", "include_undone": true}),
+    );
+    assert_eq!(
+        payload_of(&shown)["results"].as_array().unwrap().len(),
+        1,
+        "{shown}"
+    );
+    let tools = search(
+        4,
+        json!({"query": "toolresultword", "include_tools": true}),
+    );
+    assert_eq!(
+        payload_of(&tools)["results"].as_array().unwrap().len(),
+        1,
+        "{tools}"
+    );
+    serve.finish();
+}
+
+#[test]
 fn forget_purges_everything_and_nothing_comes_back() {
     let home = Home::new();
     small_history(&home);
