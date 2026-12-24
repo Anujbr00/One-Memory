@@ -1389,6 +1389,59 @@ fn final_scan_covers_stored_rows_on_the_way_out() {
 }
 
 #[test]
+fn cli_lines_are_final_scanned_whole() {
+    // L3: the final scan covers whole assembled CLI lines — forget titles,
+    // search session ids, status withheld locators — not just excerpts.
+    let home = Home::new();
+    let app = home.project("app");
+    home.session(
+        &app,
+        "aaaa1111",
+        &[user("u1", None, &app, "innocentword start")],
+    );
+    home.ok(&["sync"]);
+    let secret = format!("sk-ant-api03-{}", "Ab1Cd2Ef3G".repeat(4));
+
+    // A legacy title holding a secret: `forget` listing must not print it.
+    let conn = Connection::open(home.database()).unwrap();
+    conn.execute(
+        "UPDATE sessions SET title = ?1 WHERE external_id = 'aaaa1111'",
+        rusqlite::params![format!("look {secret} here")],
+    )
+    .unwrap();
+    drop(conn);
+    let listed = home.ok(&["forget"]);
+    assert!(!listed.contains(&secret), "title leaked: {listed}");
+    assert!(listed.contains("[redacted]"), "{listed}");
+
+    // A legacy session id holding a secret: the search line must not print it.
+    let conn = Connection::open(home.database()).unwrap();
+    conn.execute(
+        "UPDATE sessions SET external_id = ?1 WHERE external_id = 'aaaa1111'",
+        rusqlite::params![secret.clone()],
+    )
+    .unwrap();
+    drop(conn);
+    let found = home.ok(&["search", "innocentword"]);
+    assert!(found.contains("innocentword"), "{found}");
+    assert!(!found.contains(&secret), "session id leaked: {found}");
+    assert!(found.contains("[redacted]"), "{found}");
+
+    // A legacy locator holding a secret: the withheld line must not print it.
+    let conn = Connection::open(home.database()).unwrap();
+    conn.execute(
+        "UPDATE sessions SET external_id = 'aaaa1111', locator = ?1, policy_epoch = 'stale' WHERE tool = 'claude-code'",
+        rusqlite::params![format!("{secret}loc")],
+    )
+    .unwrap();
+    drop(conn);
+    let status = home.ok(&["status"]);
+    assert!(status.contains("withheld  1 session"), "{status}");
+    assert!(!status.contains(&secret), "locator leaked: {status}");
+    assert!(status.contains("[redacted]"), "{status}");
+}
+
+#[test]
 fn sync_stops_below_the_free_space_floor() {
     let home = Home::new();
     let app = home.project("app");
