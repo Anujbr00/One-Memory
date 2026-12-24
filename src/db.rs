@@ -30,7 +30,20 @@ pub use forget::{Forgotten, SessionInfo, with_subagents};
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_sync.sql"),
+    include_str!("../migrations/0003_foundations.sql"),
 ];
+
+/// The policy a stored session was written under: redaction rules, the
+/// tool-output setting, and the foundation limits/tokenizer versions. A
+/// mismatch hides the session until an approved reload (C25/C7).
+pub fn policy_epoch(redaction_version: &str, store_tool_output: bool) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(format!(
+            "v1\0{redaction_version}\0tool_output={store_tool_output}\0limits=v1\0fts=parts1"
+        ))
+    )
+}
 
 pub struct Store {
     conn: Connection,
@@ -58,6 +71,10 @@ pub struct NewMessage {
     pub content: Redacted,
     pub created_at: Option<i64>,
     pub undone: bool,
+    /// Line in the source file, if the adapter reported one.
+    pub source_line: Option<i64>,
+    /// Content block within that record, if reported.
+    pub source_block: Option<i64>,
 }
 
 /// What is known about a session once all of it has been written.
@@ -71,6 +88,32 @@ pub struct SessionMeta {
     pub redaction_version: String,
     /// False when records were skipped: a message's absence then proves nothing.
     pub complete: bool,
+    /// Primary source file (redacted), for locator tracking and diagnostics.
+    pub locator: Option<Redacted>,
+    /// The policy this load was written under; see [`policy_epoch`].
+    pub policy_epoch: String,
+}
+
+/// What is known about a stored session before deciding to reload it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionLoadState {
+    pub fingerprint: Option<String>,
+    pub policy_epoch: String,
+    pub quality: String,
+    /// A quarantine entry withholds this session until a clean reload.
+    pub quarantined: bool,
+}
+
+/// A session withheld from visible output, and why (C17, as amended).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WithheldSession {
+    pub tool: String,
+    pub external_id: String,
+    pub category: String,
+    pub reason: String,
+    pub locator: Option<String>,
+    /// Unix milliseconds when first withheld, if known.
+    pub since: Option<i64>,
 }
 
 impl Store {
@@ -96,7 +139,7 @@ impl Store {
         ensure!(mode == "wal", "could not enable WAL mode (got {mode})");
         // Temporary data stays in memory rather than in files elsewhere.
         conn.execute_batch(
-            "PRAGMA synchronous = NORMAL;
+            "PRAGMA synchronous = FULL;
              PRAGMA foreign_keys = ON;
              PRAGMA temp_store = MEMORY;",
         )?;
@@ -174,6 +217,187 @@ impl Store {
         Ok(found.flatten())
     }
 
+    /// Load state for the reload decision: fingerprint, policy epoch, quality
+    /// and whether quarantine withholds the session.
+    pub fn load_state(&self, tool: &str, session: &SafeId) -> Result<Option<SessionLoadState>> {
+        let found = self
+            .conn
+            .query_row(
+                "SELECT fingerprint, policy_epoch, quality FROM sessions
+                 WHERE tool = ?1 AND external_id = ?2",
+                params![tool, session.as_str()],
+                |row| {
+                    Ok(SessionLoadState {
+                        fingerprint: row.get(0)?,
+                        policy_epoch: row.get(1)?,
+                        quality: row.get(2)?,
+                        quarantined: false,
+                    })
+                },
+            )
+            .optional()?;
+        let Some(mut state) = found else {
+            return Ok(None);
+        };
+        state.quarantined = self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM quarantine
+             WHERE tool = ?1 AND session_external_id = ?2)",
+            params![tool, session.as_str()],
+            |row| row.get::<_, i64>(0),
+        )? != 0;
+        Ok(Some(state))
+    }
+
+    /// The store generation: bumped by each committed logical change, never
+    /// by a true no-op. `None` before migration 0003 (read-only previews).
+    pub fn generation(&self) -> Result<Option<i64>> {
+        self.control_value("generation")
+    }
+
+    /// The store's own random id, stable for its lifetime. `None` pre-0003.
+    pub fn store_id(&self) -> Result<Option<String>> {
+        self.control_value("store_id")
+    }
+
+    fn control_value<T>(&self, column: &str) -> Result<Option<T>>
+    where
+        T: rusqlite::types::FromSql,
+    {
+        if self.schema_version()? < 3 {
+            return Ok(None);
+        }
+        // `column` is only ever a literal from this module.
+        let sql = format!("SELECT {column} FROM store_control WHERE id = 1");
+        Ok(self.conn.query_row(&sql, [], |row| row.get(0)).optional()?)
+    }
+
+    /// Records a withheld session: category, bounded redacted detail and
+    /// locator, the policy epoch attempted, and where the first problem was.
+    /// Repeated failures of the same category bump `attempts`, never rows.
+    pub fn withhold(
+        &self,
+        tool: &str,
+        session: &SafeId,
+        locator: &Redacted,
+        category: &str,
+        detail: &Redacted,
+        epoch: &str,
+        source_line: Option<i64>,
+    ) -> Result<()> {
+        let now = time::now();
+        self.conn.execute(
+            "INSERT INTO quarantine
+                 (tool, session_external_id, locator, category, detail, epoch,
+                  source_line, attempts, first_seen_at, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8)
+             ON CONFLICT (tool, session_external_id, category) DO UPDATE SET
+                 locator = excluded.locator,
+                 detail = excluded.detail,
+                 epoch = excluded.epoch,
+                 source_line = excluded.source_line,
+                 attempts = attempts + 1,
+                 last_seen_at = excluded.last_seen_at",
+            params![
+                tool,
+                session.as_str(),
+                locator.headline(500).as_str(),
+                category,
+                detail.headline(500).as_str(),
+                epoch,
+                source_line,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Every session withheld under `epoch` (see [`policy_epoch`]): quarantined
+    /// sessions, incomplete/blocked ones, and policy mismatches — including
+    /// mismatches whose source is gone. This is the one list `status` reports
+    /// and the later search/MCP must report (C17, as amended).
+    pub fn withheld(&self, epoch: &str) -> Result<Vec<WithheldSession>> {
+        if self.schema_version()? < 3 {
+            return Ok(Vec::new());
+        }
+        let mut out: Vec<WithheldSession> = Vec::new();
+        let mut known: HashSet<(String, String)> = HashSet::new();
+        {
+            let mut statement = self.conn.prepare(
+                "SELECT tool, session_external_id, category, detail, locator, first_seen_at
+                 FROM quarantine ORDER BY tool, session_external_id, category",
+            )?;
+            let rows = statement
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, Option<String>>(4)?,
+                        row.get::<_, i64>(5)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (tool, external_id, category, detail, locator, first_seen) in rows {
+                let external_id = external_id.unwrap_or_else(|| locator.clone().unwrap_or_default());
+                known.insert((tool.clone(), external_id.clone()));
+                out.push(WithheldSession {
+                    tool,
+                    external_id,
+                    category,
+                    reason: detail,
+                    locator,
+                    since: Some(first_seen),
+                });
+            }
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT tool, external_id, quality, locator, ingested_at FROM sessions
+             WHERE quality <> 'complete' OR policy_epoch <> ?1
+             ORDER BY tool, external_id",
+        )?;
+        let mismatched = statement
+            .query_map([epoch], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (tool, external_id, quality, locator, ingested_at) in mismatched {
+            if known.contains(&(tool.clone(), external_id.clone())) {
+                continue;
+            }
+            let (category, reason) = if quality != "complete" {
+                (
+                    quality.clone(),
+                    format!("session is {quality}; an approved reload is needed"),
+                )
+            } else {
+                (
+                    "policy".to_string(),
+                    "stored under a different policy; run `memoryd sync` to reload it"
+                        .to_string(),
+                )
+            };
+            out.push(WithheldSession {
+                tool,
+                external_id,
+                category,
+                reason,
+                locator,
+                since: (ingested_at > 0).then_some(ingested_at),
+            });
+        }
+        out.sort_by(|a, b| {
+            (&a.tool, &a.external_id, &a.category).cmp(&(&b.tool, &b.external_id, &b.category))
+        });
+        Ok(out)
+    }
+
     /// Starts writing a session. Nothing changes until the writer finishes.
     pub fn session_writer<'a>(
         &'a mut self,
@@ -199,6 +423,7 @@ impl Store {
         Ok(SessionWriter {
             tx,
             tool,
+            session: session.as_str().to_string(),
             id,
             next_seq,
             seen: HashSet::new(),
@@ -258,7 +483,7 @@ impl Store {
     /// Puts everything already stored through the current rules, which works
     /// when the source files are long gone. Returns the number of values
     /// changed; if any, a purge is left pending.
-    pub fn redact_again(&mut self, redactor: &Redactor) -> Result<usize> {
+    pub fn redact_again(&mut self, redactor: &Redactor, store_tool_output: bool) -> Result<usize> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -277,13 +502,25 @@ impl Store {
         changed += rewrite(&tx, "sources", "error", "true", text)?;
         changed += rewrite_projects(&tx, redactor)?;
         changed += rewrite_session_files(&tx, redactor)?;
+        if changed > 0 {
+            recompute_search_parts(&tx)?;
+        }
         tx.execute(
-            "UPDATE sessions SET redaction_version = ?1",
-            [redactor.version()],
+            "UPDATE sessions SET redaction_version = ?1, policy_epoch = ?2",
+            params![
+                redactor.version(),
+                policy_epoch(redactor.version(), store_tool_output)
+            ],
         )?;
         set_state(&tx, "redaction_version", redactor.version())?;
+        set_state(
+            &tx,
+            "policy_epoch",
+            &policy_epoch(redactor.version(), store_tool_output),
+        )?;
         if changed > 0 {
             set_state(&tx, "purge_pending", "1")?;
+            bump_generation(&tx)?;
         }
         tx.commit()?;
         Ok(changed)
@@ -295,6 +532,7 @@ impl Store {
 pub struct SessionWriter<'a> {
     tx: Transaction<'a>,
     tool: &'a str,
+    session: String,
     id: i64,
     next_seq: i64,
     seen: HashSet<i64>,
@@ -313,7 +551,26 @@ impl SessionWriter<'_> {
             content,
             created_at,
             undone,
+            source_line,
+            source_block,
         } = message;
+        // Derived only from the redacted body, in the same write.
+        let body_hash = format!("{:x}", Sha256::digest(content.as_str()));
+        let search_parts = identifier_parts(content.as_str());
+        let record_key = if external_id.is_global() {
+            external_id.as_str().to_string()
+        } else {
+            format!(
+                "r-{:x}",
+                Sha256::digest(format!(
+                    "{}\0{}\0{}\0{}\0{body_hash}",
+                    self.tool,
+                    self.session,
+                    source_line.unwrap_or(0),
+                    source_block.unwrap_or(0)
+                ))
+            )
+        };
         for part in [role.as_str(), kind.as_str(), content.as_str()] {
             self.content.update(part);
             self.content.update([0]);
@@ -329,7 +586,9 @@ impl SessionWriter<'_> {
                 self.tx
                     .prepare_cached(
                         "UPDATE messages SET role = ?2, kind = ?3, tool_name = ?4,
-                             created_at = ?5, undone = ?6
+                             created_at = ?5, undone = ?6, content = ?7,
+                             search_parts = ?8, source_line = ?9, source_block = ?10,
+                             body_hash = ?11, record_key = ?12
                          WHERE id = ?1",
                     )?
                     .execute(params![
@@ -338,13 +597,14 @@ impl SessionWriter<'_> {
                         kind.as_str(),
                         tool_name,
                         created_at,
-                        undone
+                        undone,
+                        content.as_str(),
+                        search_parts,
+                        source_line,
+                        source_block,
+                        body_hash,
+                        record_key
                     ])?;
-                self.tx
-                    .prepare_cached(
-                        "UPDATE messages SET content = ?2 WHERE id = ?1 AND content <> ?2",
-                    )?
-                    .execute(params![row, content.as_str()])?;
                 row
             }
             None => {
@@ -357,8 +617,9 @@ impl SessionWriter<'_> {
                 self.tx
                     .prepare_cached(
                         "INSERT INTO messages (session_id, seq, external_id, role, kind,
-                             tool_name, content, created_at, undone)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                             tool_name, content, created_at, undone, search_parts,
+                             source_line, source_block, body_hash, record_key)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
                     )?
                     .execute(params![
                         self.id,
@@ -369,7 +630,12 @@ impl SessionWriter<'_> {
                         tool_name,
                         content.as_str(),
                         created_at,
-                        undone
+                        undone,
+                        search_parts,
+                        source_line,
+                        source_block,
+                        body_hash,
+                        record_key
                     ])?;
                 self.next_seq += 1;
                 self.tx.last_insert_rowid()
@@ -443,6 +709,11 @@ impl SessionWriter<'_> {
             None => None,
         };
         let content_hash = format!("{:x}", self.content.finalize());
+        // A clean complete load clears any withholding for this session.
+        self.tx.execute(
+            "DELETE FROM quarantine WHERE tool = ?1 AND session_external_id = ?2",
+            params![self.tool, self.session],
+        )?;
         self.tx.execute(
             "UPDATE sessions SET parent_external_id = ?2,
                  project_id = coalesce(project_id, ?3),
@@ -451,7 +722,9 @@ impl SessionWriter<'_> {
                  (started_at, ended_at, message_count) =
                      (SELECT min(created_at), max(created_at), count(*)
                       FROM messages WHERE session_id = ?1),
-                 content_hash = ?6, fingerprint = ?7, redaction_version = ?8, ingested_at = ?9
+                 content_hash = ?6, fingerprint = ?7, redaction_version = ?8, ingested_at = ?9,
+                 locator = coalesce(?10, locator), policy_epoch = ?11,
+                 quality = ?12
              WHERE id = ?1",
             params![
                 self.id,
@@ -462,9 +735,13 @@ impl SessionWriter<'_> {
                 content_hash,
                 meta.fingerprint,
                 meta.redaction_version,
-                time::now()
+                time::now(),
+                meta.locator.as_ref().map(Redacted::as_str),
+                meta.policy_epoch,
+                if meta.complete { "complete" } else { "partial" }
             ],
         )?;
+        bump_generation(&self.tx)?;
         self.tx.commit()?;
         Ok(())
     }
@@ -497,6 +774,117 @@ fn project_id(conn: &Connection, root: &Redacted) -> Result<i64> {
         params![root, id],
     )?;
     Ok(id)
+}
+
+/// One committed logical change. No-op paths never call this.
+fn bump_generation(conn: &Connection) -> Result<()> {
+    conn.execute(
+        "UPDATE store_control SET generation = generation + 1 WHERE id = 1",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Identifier parts of `text` for the FTS `parts` column (C10, as amended):
+/// split identifier-like runs on `_` and camelCase/acronym boundaries,
+/// lowercase, deduplicate, bound. Ordinary words contribute nothing, so the
+/// parts column stays small; the content column still holds the whole text.
+/// Derived by callers only from redacted text.
+pub(crate) fn identifier_parts(text: &str) -> String {
+    const MAX_PARTS: usize = 4096;
+    const MAX_BYTES: usize = 64 * 1024;
+    let mut parts: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut bytes = 0usize;
+    let mut run_start: Option<usize> = None;
+    let mut done = false;
+    // A sentinel stops the final run.
+    for (at, ch) in text.char_indices().chain(std::iter::once((text.len(), '\0'))) {
+        let ident = ch.is_ascii_alphanumeric() || ch == '_';
+        if ident && run_start.is_none() {
+            run_start = Some(at);
+        }
+        if !ident && let Some(start) = run_start.take() {
+            let token = &text[start..at];
+            for part in token_parts(token) {
+                let part = part.to_ascii_lowercase();
+                if part.len() < 2 || !seen.insert(part.clone()) {
+                    continue;
+                }
+                bytes += part.len() + 1;
+                if bytes > MAX_BYTES {
+                    done = true;
+                    break;
+                }
+                parts.push(part);
+                if parts.len() >= MAX_PARTS {
+                    done = true;
+                    break;
+                }
+            }
+            if done {
+                break;
+            }
+        }
+    }
+    parts.join(" ")
+}
+
+/// The parts of one identifier-like token: underscore segments, each split on
+/// camelCase boundaries. Empty unless the token is a multi-part identifier.
+fn token_parts(token: &str) -> Vec<&str> {
+    let segments: Vec<&str> = token.split('_').filter(|s| !s.is_empty()).collect();
+    let mut parts = Vec::new();
+    if segments.len() > 1 {
+        for segment in &segments {
+            parts.extend(camel_split(segment));
+        }
+    } else if let [only] = segments.as_slice() {
+        let split = camel_split(only);
+        if split.len() > 1 {
+            parts.extend(split);
+        }
+    }
+    parts
+}
+
+/// `getHTTPResponse` → `get`, `HTTP`, `Response`. Input is ASCII.
+fn camel_split(segment: &str) -> Vec<&str> {
+    let bytes = segment.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    for i in 1..bytes.len() {
+        let prev = bytes[i - 1];
+        let cur = bytes[i];
+        let next = bytes.get(i + 1).copied();
+        let boundary = (cur.is_ascii_uppercase())
+            && (prev.is_ascii_lowercase()
+                || prev.is_ascii_digit()
+                || (prev.is_ascii_uppercase()
+                    && next.is_some_and(|n| n.is_ascii_lowercase())));
+        if boundary {
+            parts.push(&segment[start..i]);
+            start = i;
+        }
+    }
+    parts.push(&segment[start..]);
+    parts.into_iter().filter(|part| !part.is_empty()).collect()
+}
+
+/// Recomputes `search_parts` from stored content after re-redaction, so no
+/// stale part of a rewritten value survives in the index.
+fn recompute_search_parts(conn: &Connection) -> Result<()> {
+    let rows: Vec<(i64, String)> = conn
+        .prepare("SELECT id, content FROM messages ORDER BY id")?
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut update = conn.prepare_cached(
+        "UPDATE messages SET search_parts = ?2 WHERE id = ?1 AND search_parts <> ?2",
+    )?;
+    for (id, content) in rows {
+        update.execute(params![id, identifier_parts(&content)])?;
+    }
+    Ok(())
 }
 
 /// The tombstone of a session or message: a hash, so it holds no text.
