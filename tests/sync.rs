@@ -798,6 +798,89 @@ fn forget_rechecks_the_preview_after_the_prompt() {
 }
 
 #[test]
+fn reads_in_another_process_write_nothing_while_a_writer_holds_the_lock() {
+    let home = Home::new();
+    let app = home.project("app");
+    home.session(&app, "aaaa1111", &[user("u1", None, &app, "precious work")]);
+    home.ok(&["sync"]);
+
+    let dir = home.data();
+    let listing = || {
+        let mut found = BTreeMap::new();
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            found.insert(
+                path.file_name().unwrap().to_string_lossy().into_owned(),
+                fs::read(&path).unwrap(),
+            );
+        }
+        found
+    };
+    let before = listing();
+    assert!(before.contains_key("memory.db"), "{before:?}");
+
+    // Another process holds the exclusive lock, as a running sync would.
+    let lock_file = dir.join("sync.lock");
+    let marker = home.path().join("lock-held");
+    let mut holder = Command::new("flock")
+        .args(["-x", lock_file.to_str().unwrap(), "sh", "-c"])
+        .arg(format!("touch {}; exec sleep 60", marker.display()))
+        .spawn()
+        .expect("the flock utility (util-linux) is required for this test");
+    for _ in 0..100 {
+        if marker.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(marker.exists(), "the lock holder never started");
+
+    // A read in its own process waits, fails cleanly, and writes nothing.
+    let blocked = home.run(&["status"]);
+    assert!(!blocked.status.success(), "status must not jump the lock");
+    assert!(
+        String::from_utf8_lossy(&blocked.stderr).contains("another memoryd is writing"),
+        "{}",
+        String::from_utf8_lossy(&blocked.stderr)
+    );
+    assert_eq!(listing(), before, "the blocked read wrote nothing");
+
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+
+    // Unblocked, the same read succeeds and still writes nothing.
+    let status = home.ok(&["status"]);
+    assert!(status.contains("sessions  1"), "{status}");
+    assert_eq!(listing(), before, "the read wrote nothing");
+
+    // A real sync and a real read, in two processes at once: the sync
+    // lands, and the store is intact afterwards either way.
+    home.session(
+        &app,
+        "bbbb2222",
+        &[user("v1", None, &app, "second session")],
+    );
+    let mut sync = home.command(&["sync"]).spawn().unwrap();
+    let racing = home.run(&["status"]);
+    let sync_out = sync.wait_with_output().unwrap();
+    assert!(
+        sync_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sync_out.stderr)
+    );
+    // The racing read either saw the old store, waited for the lock and saw
+    // the new one, or timed out cleanly — never a torn one.
+    assert!(
+        racing.status.success()
+            || String::from_utf8_lossy(&racing.stderr).contains("another memoryd is writing"),
+        "{}",
+        String::from_utf8_lossy(&racing.stderr)
+    );
+    assert_eq!(home.query("SELECT count(*) FROM sessions"), 2);
+    assert!(home.ok(&["status"]).contains("sessions  2"));
+}
+
+#[test]
 fn a_kept_fork_keeps_its_copies() {
     let home = Home::new();
     let app = home.project("app");
