@@ -335,57 +335,127 @@ fn forget(out: &mut impl Write, config_file: &Path, args: &Forget) -> Result<()>
         let store = Store::open_readonly(&database)?;
         return list_recent(out, &store.sessions()?);
     }
-    let (_lock, mut store) = open_to_write(&database)?;
-    let all = store.sessions()?;
+    // Preview phase (C13): resolve the exact sessions (and any fork copies)
+    // under a shared lock, print them, then let that lock go before asking
+    // anything. The questions are asked with no lock held at all, and the
+    // preview is bound to the store generation, store id and policy epoch
+    // captured with it; the locked phase below rechecks all three.
+    let (keys, preview_copies, delete_copies, preview_generation, preview_store, preview_epoch) = {
+        let (chosen_keys, copies_keys, generation, store_id, epoch) = {
+            let _lock = lock::acquire_shared_if_present(
+                database.parent().context("the database has no folder")?,
+                Duration::from_secs(5),
+            )?;
+            let store = Store::open_readonly(&database)?;
+            let all = store.sessions()?;
 
-    let chosen = match &args.dir {
-        Some(dir) => {
-            let found = in_dir(&all, dir)?;
-            ensure!(
-                !found.is_empty(),
-                "no stored session was run in {}",
-                dir.display()
-            );
-            found
+            let chosen = match &args.dir {
+                Some(dir) => {
+                    let found = in_dir(&all, dir)?;
+                    ensure!(
+                        !found.is_empty(),
+                        "no stored session was run in {}",
+                        dir.display()
+                    );
+                    found
+                }
+                None => pick(&all, &args.sessions)?,
+            };
+            let chosen = db::with_subagents(&all, &chosen);
+            writeln!(out, "Sessions to delete:")?;
+            show(out, &all, &chosen)?;
+
+            // Forks and resumed sessions copy messages; follow the copies.
+            let mut copies: Vec<i64> = Vec::new();
+            loop {
+                let holding = [chosen.as_slice(), &copies].concat();
+                let more: Vec<i64> = db::with_subagents(&all, &store.sharing(&holding)?)
+                    .into_iter()
+                    .filter(|row| !holding.contains(row))
+                    .collect();
+                if more.is_empty() {
+                    break;
+                }
+                copies.extend(more);
+            }
+            if !copies.is_empty() {
+                writeln!(
+                    out,
+                    "These hold copies of their messages (forks or resumes):"
+                )?;
+                show(out, &all, &copies)?;
+            }
+            let keys_of = |rows: &[i64]| {
+                all.iter()
+                    .filter(|session| rows.contains(&session.row))
+                    .map(|session| (session.tool.clone(), session.external_id.clone()))
+                    .collect::<Vec<_>>()
+            };
+            (
+                keys_of(&chosen),
+                keys_of(&copies),
+                store.generation()?,
+                store.store_id()?,
+                store.state("policy_epoch")?,
+            )
+        };
+        let preview_copies = copies_keys.len();
+        let delete_copies = !copies_keys.is_empty()
+            && (args.copies || (!args.yes && confirm(out, "Delete those too?")?));
+        let mut keys = chosen_keys;
+        ensure!(!keys.is_empty(), "nothing to delete");
+        if delete_copies {
+            keys.extend(copies_keys);
         }
-        None => pick(&all, &args.sessions)?,
+        let question = format!(
+            "Delete {}? This can't be undone.",
+            plural(keys.len(), "session")
+        );
+        if !args.yes && !confirm(out, &question)? {
+            writeln!(out, "Nothing was deleted.")?;
+            return Ok(());
+        }
+        (
+            keys,
+            preview_copies,
+            delete_copies,
+            generation,
+            store_id,
+            epoch,
+        )
     };
-    let chosen = db::with_subagents(&all, &chosen);
-    writeln!(out, "Sessions to delete:")?;
-    show(out, &all, &chosen)?;
 
-    // Forks and resumed sessions copy messages; follow the copies.
-    let mut copies: Vec<i64> = Vec::new();
-    loop {
-        let holding = [chosen.as_slice(), &copies].concat();
-        let more: Vec<i64> = db::with_subagents(&all, &store.sharing(&holding)?)
-            .into_iter()
-            .filter(|row| !holding.contains(row))
-            .collect();
-        if more.is_empty() {
-            break;
-        }
-        copies.extend(more);
+    // Locked phase: recheck everything the preview was bound to, then delete
+    // exactly the previewed sessions. Any change since the preview means a
+    // different deletion than the one that was shown and approved.
+    let (_lock, mut store) = open_to_write(&database)?;
+    let changed =
+        "the store changed since the preview; nothing was deleted (run `memoryd forget` again)";
+    if let Some(generation) = preview_generation {
+        ensure!(store.generation()? == Some(generation), "{changed}");
     }
-    let mut targets = chosen;
-    if !copies.is_empty() {
-        writeln!(
-            out,
-            "These hold copies of their messages (forks or resumes):"
-        )?;
-        show(out, &all, &copies)?;
-        if args.copies || (!args.yes && confirm(out, "Delete those too?")?) {
-            targets.append(&mut copies);
-        }
+    if let Some(store_id) = &preview_store {
+        ensure!(
+            store.store_id()?.as_deref() == Some(store_id.as_str()),
+            "{changed}"
+        );
     }
-
-    let question = format!(
-        "Delete {}? This can't be undone.",
-        plural(targets.len(), "session")
-    );
-    if !args.yes && !confirm(out, &question)? {
-        writeln!(out, "Nothing was deleted.")?;
-        return Ok(());
+    if let Some(epoch) = &preview_epoch {
+        ensure!(
+            store.state("policy_epoch")?.as_deref() == Some(epoch.as_str()),
+            "{changed}"
+        );
+    }
+    let all = store.sessions()?;
+    let mut targets = Vec::with_capacity(keys.len());
+    for (tool, external_id) in &keys {
+        let Some(session) = all
+            .iter()
+            .find(|session| &session.tool == tool && &session.external_id == external_id)
+        else {
+            bail!("{changed}");
+        };
+        targets.push(session.row);
     }
     let done = store.forget(&targets)?;
     writeln!(
@@ -395,11 +465,11 @@ fn forget(out: &mut impl Write, config_file: &Path, args: &Forget) -> Result<()>
         plural(done.sessions, "session"),
         plural(done.messages, "message")
     )?;
-    if !copies.is_empty() {
+    if preview_copies > 0 && !delete_copies {
         writeln!(
             out,
             "Copies of some messages remain in {}; `--copies` would delete them.",
-            plural(copies.len(), "other session")
+            plural(preview_copies, "other session")
         )?;
     }
     Ok(())
