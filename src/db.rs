@@ -154,6 +154,23 @@ impl Store {
         })
     }
 
+    /// Opens the store read-only: no file creation, no migration, no journal
+    /// or WAL writes, and no statement may write (`query_only`). A database
+    /// that needs crash recovery simply fails to open here; callers report
+    /// `recovery-required` instead of opening it read-write (C12).
+    pub fn open_readonly(path: &Path) -> Result<Store> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("opening {} read-only", path.display()))?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA query_only = ON; PRAGMA foreign_keys = ON;")?;
+        let mut wal = OsString::from(path);
+        wal.push("-wal");
+        Ok(Store {
+            conn,
+            wal: wal.into(),
+        })
+    }
+
     pub fn schema_version(&self) -> Result<i64> {
         Ok(self
             .conn
