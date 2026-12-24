@@ -1103,6 +1103,53 @@ fn mcp_caps_paging_and_notices() {
     );
 }
 
+#[test]
+fn mcp_read_handles_huge_offsets_and_oversized_lines() {
+    let home = Home::new();
+    let app = home.project("app");
+    home.session(
+        &app,
+        "aaaa1111",
+        &[
+            user("u1", None, &app, "first work"),
+            assistant("a1", "u1", &app, "second work"),
+        ],
+    );
+    home.ok(&["sync"]);
+
+    let mut serve = Serve::spawn(&home);
+    serve.initialize();
+
+    // L1: offsets at and past i64::MAX page past the end — empty, with the
+    // total intact — never a wrap back to the first page, never a panic.
+    for (id, offset) in [(2i64, 9223372036854775808u64), (3, u64::MAX)] {
+        let read = serve.call(json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": {"name": "read", "arguments": {"session": "claude-code:aaaa1111", "offset": offset}}}));
+        let page = payload_of(&read);
+        assert!(
+            page["messages"].as_array().unwrap().is_empty(),
+            "offset {offset}: {page}"
+        );
+        assert_eq!(page["total"], 2, "offset {offset}: {page}");
+        assert_eq!(page["offset"].as_u64(), Some(offset), "offset {offset}: {page}");
+        assert_ne!(page["truncated"], true, "offset {offset}: {page}");
+    }
+
+    // L2: an over-long request line is a parse error, consumed to its
+    // newline, and the server answers the next request normally.
+    let huge = "a".repeat(2 * 1024 * 1024);
+    writeln!(serve.input.as_mut().unwrap(), "{huge}").unwrap();
+    serve.input.as_mut().unwrap().flush().unwrap();
+    let mut line = String::new();
+    serve.output.read_line(&mut line).unwrap();
+    let refusal: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(refusal["error"]["code"], -32700, "{refusal}");
+    let ping = serve.call(json!({"jsonrpc": "2.0", "id": 9, "method": "ping"}));
+    assert_eq!(ping["result"], json!({}), "{ping}");
+
+    serve.finish();
+}
+
 /// A `serve` process driven line by line, so tests can interleave other
 /// processes between its calls.
 struct Serve {
