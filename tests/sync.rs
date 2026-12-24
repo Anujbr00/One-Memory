@@ -1341,9 +1341,13 @@ fn a_symlinked_project_directory_is_not_read() {
     fs::create_dir_all(&projects).unwrap();
     std::os::unix::fs::symlink(&real_dir, projects.join(&folder)).unwrap();
 
-    home.ok(&["sync"]);
+    let out = home.ok(&["sync"]);
     assert_eq!(home.counts().sessions, 0, "a symlinked root must not bind");
     assert!(!home.data_contains("boundword"));
+    // Refused, but never silently (H1): the sync says so, status shows why.
+    assert!(out.contains("problems"), "{out}");
+    let status = home.ok(&["status"]);
+    assert!(status.contains("withheld  1 session"), "{status}");
 
     // The same directory, really there: now it binds and loads.
     fs::remove_file(projects.join(&folder)).unwrap();
@@ -1351,6 +1355,92 @@ fn a_symlinked_project_directory_is_not_read() {
     home.ok(&["sync"]);
     assert_eq!(home.counts().sessions, 1);
     assert!(home.data_contains("boundword"));
+}
+
+#[test]
+fn a_symlinked_home_is_reported_not_silently_skipped() {
+    // H1: every source sits under a HOME that is itself a symlink. Binding
+    // refuses symlinked components (by design), but the refusal must be
+    // loud — problems in sync and status — never a silent "loaded 0".
+    let home = Home::new();
+    let app = home.project("app");
+    home.session(
+        &app,
+        "aaaa1111",
+        &[user("u1", None, &app, "linkhomeword work")],
+    );
+    let link_root = tempfile::tempdir().unwrap();
+    let link_home = link_root.path().join("linkhome");
+    std::os::unix::fs::symlink(home.path(), &link_home).unwrap();
+
+    let via_link = Command::new(MEMORYD)
+        .args(["sync"])
+        .env_clear()
+        .env("HOME", &link_home)
+        .output()
+        .unwrap();
+    let out = success(via_link);
+    assert!(out.contains("loaded    0 sessions"), "{out}");
+    assert!(out.contains("problems"), "the refusal is reported: {out}");
+    assert_eq!(home.counts().sessions, 0);
+
+    let status = Command::new(MEMORYD)
+        .args(["status"])
+        .env_clear()
+        .env("HOME", &link_home)
+        .output()
+        .unwrap();
+    let status = success(status);
+    assert!(status.contains("problems"), "{status}");
+    assert!(status.contains("aaaa1111.jsonl"), "{status}");
+    assert!(status.contains("binding"), "the reason names the bind: {status}");
+    assert!(status.contains("withheld  1 session"), "{status}");
+
+    // With the real HOME the same sync loads the session.
+    let out = home.ok(&["sync"]);
+    assert!(out.contains("loaded    1 session"), "{out}");
+    assert!(home.data_contains("linkhomeword"));
+    assert!(!home.ok(&["status"]).contains("withheld"), "withheld cleared");
+}
+
+#[test]
+fn an_unreadable_source_withholds_the_prior_snapshot() {
+    // M2: a source that stops being readable must not leave its prior
+    // snapshot searchable. It is reported and withheld until a clean read.
+    let home = Home::new();
+    let app = home.project("app");
+    let path = home.session(
+        &app,
+        "aaaa1111",
+        &[user("u1", None, &app, "zebrawork kept")],
+    );
+    home.ok(&["sync"]);
+    assert!(home.data_contains("zebrawork"));
+
+    // Replace the transcript with a symlink to a copy beside it: binding
+    // refuses to open it, so the source is unreadable to memoryd.
+    let backup = path.with_extension("bak");
+    fs::rename(&path, &backup).unwrap();
+    std::os::unix::fs::symlink(&backup, &path).unwrap();
+
+    let out = home.ok(&["sync"]);
+    assert!(out.contains("problems"), "{out}");
+    assert_eq!(home.counts().sessions, 1, "the stored row is kept");
+    let status = home.ok(&["status"]);
+    assert!(status.contains("withheld  1 session"), "{status}");
+    assert!(status.contains("[unreadable]"), "{status}");
+    // Withheld means invisible: search finds nothing, and says why.
+    let found = home.ok(&["search", "zebrawork"]);
+    assert!(found.contains("no matches for zebrawork"), "{found}");
+    assert!(found.contains("withheld  1 session"), "{found}");
+
+    // Readable again: the clean reload publishes and clears withholding.
+    fs::remove_file(&path).unwrap();
+    fs::rename(&backup, &path).unwrap();
+    let out = home.ok(&["sync"]);
+    assert!(out.contains("loaded    1 session"), "{out}");
+    assert!(!home.ok(&["status"]).contains("withheld"), "status");
+    assert!(home.ok(&["search", "zebrawork"]).contains("aaaa1111"));
 }
 
 #[test]

@@ -17,7 +17,11 @@ pub trait Adapter: Send + Sync {
 
     /// The sessions in `files`, which are every match of one tool's registry
     /// patterns. Reads no more than it needs to name and fingerprint them.
-    fn list(&self, files: &[PathBuf]) -> Result<Vec<SessionRef>>;
+    /// A file that cannot be bound or opened is never skipped silently: it
+    /// comes back in [`Listed::skipped`] with the reason (and its session,
+    /// when the path names one), so sync can report it and withhold any
+    /// prior snapshot (H1/M2).
+    fn list(&self, files: &[PathBuf]) -> Result<Listed>;
 
     /// Reads one session, handing each message to `sink` as it is read.
     /// `deadline` bounds this one attempt: adapters must stop (and be
@@ -31,6 +35,26 @@ pub fn for_format(format: &str) -> Option<&'static dyn Adapter> {
         "claude-jsonl" => Some(&claude::ClaudeCode),
         _ => None,
     }
+}
+
+/// What `list` found: the sessions it could fingerprint, and every file it
+/// had to skip, with why.
+#[derive(Debug, Default, PartialEq)]
+pub struct Listed {
+    pub sessions: Vec<SessionRef>,
+    pub skipped: Vec<SkippedSource>,
+}
+
+/// One source file `list` could not read. `reason` names positions only,
+/// never file content.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SkippedSource {
+    pub path: PathBuf,
+    pub reason: String,
+    /// The session the path names, when it can be told without reading the
+    /// file: sync withholds its prior snapshot so stale text stays hidden.
+    pub external_id: Option<String>,
+    pub parent_external_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
