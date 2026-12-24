@@ -238,32 +238,25 @@ fn status(out: &mut impl Write, config_file: &Path, registry_file: &Path) -> Res
             "purge     pending; run `memoryd sync` to remove deleted text from disk"
         )?;
     }
-    let mut scanner: Option<Redactor> = None;
+    // Every assembled line below gets the final scan (L3), whatever the
+    // schema version: stored diagnostics may predate the current rules.
+    let scanner = Redactor::new(&config.privacy.redact_patterns)?;
     if version >= 3 {
-        let redactor = Redactor::new(&config.privacy.redact_patterns)?;
-        let epoch = policy_epoch(redactor.version(), config.privacy.store_tool_output);
+        let epoch = policy_epoch(scanner.version(), config.privacy.store_tool_output);
         let withheld = store.withheld(&epoch)?;
         show_withheld(
             out,
             &withheld,
             "not visible; run `memoryd sync`",
-            Some(&redactor),
+            Some(&scanner),
         )?;
-        scanner = Some(redactor);
     }
     let problems = store.problems()?;
     if !problems.is_empty() {
         writeln!(out, "problems  {}", problems.len())?;
         for (path, error) in problems {
-            // Stored diagnostics get the final scan too: they are assembled
-            // output, and may predate the current rules.
-            let path = scanner
-                .as_ref()
-                .map_or(path.clone(), |r| r.final_scan(&path).as_str().to_string());
-            let error = scanner
-                .as_ref()
-                .map_or(error.clone(), |r| r.final_scan(&error).as_str().to_string());
-            writeln!(out, "    {path}: {error}")?;
+            let line = format!("    {path}: {error}");
+            writeln!(out, "{}", scanner.final_scan(&line).as_str())?;
         }
     }
     Ok(())
@@ -404,16 +397,14 @@ fn search(out: &mut impl Write, config_file: &Path, args: &SearchArgs) -> Result
     }
     for hit in &hits {
         let when = hit.created_at.map(time::date).unwrap_or_default();
-        // Final scan of the assembled line (the excerpt came from a stored
-        // row; older rules may have left a secret in it).
-        writeln!(
-            out,
+        // Final scan of the whole assembled line (L3): the excerpt came
+        // from a stored row older rules may have left a secret in, and the
+        // tool and session id are stored text too.
+        let line = format!(
             "{}:{}  {when}  {}  {}",
-            hit.tool,
-            hit.external_id,
-            hit.role,
-            redactor.final_scan(&hit.excerpt).as_str()
-        )?;
+            hit.tool, hit.external_id, hit.role, hit.excerpt
+        );
+        writeln!(out, "{}", redactor.final_scan(&line).as_str())?;
     }
     let withheld = store.withheld(&epoch)?;
     show_withheld(
@@ -445,21 +436,26 @@ fn show_withheld(
             .locator
             .as_deref()
             .map_or_else(String::new, |locator| format!(" ({locator})"));
-        let reason = scanner.map_or_else(
-            || session.reason.clone(),
-            |r| r.final_scan(&session.reason).as_str().to_string(),
-        );
-        writeln!(
-            out,
+        // The whole assembled line is scanned — locator and ids included,
+        // not just the reason (L3).
+        let line = format!(
             "    {}:{} [{}] {}{locator}",
-            session.tool, session.external_id, session.category, reason
-        )?;
+            session.tool, session.external_id, session.category, session.reason
+        );
+        let line = scanner.map_or_else(
+            || line.clone(),
+            |r| r.final_scan(&line).as_str().to_string(),
+        );
+        writeln!(out, "{line}")?;
     }
     Ok(())
 }
 
 fn forget(out: &mut impl Write, config_file: &Path, args: &Forget) -> Result<()> {
     let config = Config::load(config_file)?;
+    // Lines shown to the user are final-scanned whole (L3): titles and
+    // project paths in stored rows may predate the current rules.
+    let redactor = Redactor::new(&config.privacy.redact_patterns)?;
     let database = config.database_path(&process_env)?;
     ensure!(database.exists(), "nothing is stored yet");
     if args.dir.is_none() && args.sessions.is_empty() {
@@ -469,7 +465,7 @@ fn forget(out: &mut impl Write, config_file: &Path, args: &Forget) -> Result<()>
             Duration::from_secs(5),
         )?;
         let store = Store::open_readonly(&database)?;
-        return list_recent(out, &store.sessions()?);
+        return list_recent(out, &store.sessions()?, &redactor);
     }
     // Preview phase (C13): resolve the exact sessions (and any fork copies)
     // under a shared lock, print them, then let that lock go before asking
@@ -499,7 +495,7 @@ fn forget(out: &mut impl Write, config_file: &Path, args: &Forget) -> Result<()>
             };
             let chosen = db::with_subagents(&all, &chosen);
             writeln!(out, "Sessions to delete:")?;
-            show(out, &all, &chosen)?;
+            show(out, &all, &chosen, &redactor)?;
 
             // Forks and resumed sessions copy messages; follow the copies.
             let mut copies: Vec<i64> = Vec::new();
@@ -519,7 +515,7 @@ fn forget(out: &mut impl Write, config_file: &Path, args: &Forget) -> Result<()>
                     out,
                     "These hold copies of their messages (forks or resumes):"
                 )?;
-                show(out, &all, &copies)?;
+                show(out, &all, &copies, &redactor)?;
             }
             let keys_of = |rows: &[i64]| {
                 all.iter()
@@ -619,13 +615,13 @@ fn forget(out: &mut impl Write, config_file: &Path, args: &Forget) -> Result<()>
     Ok(())
 }
 
-fn list_recent(out: &mut impl Write, all: &[SessionInfo]) -> Result<()> {
+fn list_recent(out: &mut impl Write, all: &[SessionInfo], redactor: &Redactor) -> Result<()> {
     for session in all
         .iter()
         .filter(|s| s.parent_external_id.is_none())
         .take(20)
     {
-        writeln!(out, "{}", describe(session))?;
+        writeln!(out, "{}", redactor.final_scan(&describe(session)).as_str())?;
     }
     if all.is_empty() {
         writeln!(out, "Nothing is stored yet.")?;
@@ -690,9 +686,14 @@ fn pick(all: &[SessionInfo], queries: &[String]) -> Result<Vec<i64>> {
         .collect()
 }
 
-fn show(out: &mut impl Write, all: &[SessionInfo], rows: &[i64]) -> Result<()> {
+fn show(
+    out: &mut impl Write,
+    all: &[SessionInfo],
+    rows: &[i64],
+    redactor: &Redactor,
+) -> Result<()> {
     for session in all.iter().filter(|s| rows.contains(&s.row)) {
-        writeln!(out, "  {}", describe(session))?;
+        writeln!(out, "  {}", redactor.final_scan(&describe(session)).as_str())?;
     }
     Ok(())
 }
