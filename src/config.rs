@@ -34,6 +34,10 @@ pub struct Privacy {
     pub exclude_projects: Vec<String>,
     /// Regular expressions to redact, besides the built-in rules.
     pub redact_patterns: Vec<String>,
+    /// Store tool result bodies (redacted, then cut to the first and last
+    /// 4 KB). Off by default: bulky, and the likeliest place for planted
+    /// instructions.
+    pub store_tool_output: bool,
 }
 
 impl Config {
@@ -92,10 +96,12 @@ mod tests {
             [privacy]
             exclude_projects = ["~/clients/**"]
             redact_patterns = ['ACME-[0-9]+']
+            store_tool_output = true
             "#,
         )
         .unwrap();
         assert_eq!(config.privacy.redact_patterns, ["ACME-[0-9]+"]);
+        assert!(config.privacy.store_tool_output);
         assert_eq!(
             config.database_path(&env).unwrap(),
             Path::new("/h/mem/memory.db")
