@@ -356,7 +356,8 @@ impl Store {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for (tool, external_id, category, detail, locator, first_seen) in rows {
-                let external_id = external_id.unwrap_or_else(|| locator.clone().unwrap_or_default());
+                let external_id =
+                    external_id.unwrap_or_else(|| locator.clone().unwrap_or_default());
                 known.insert((tool.clone(), external_id.clone()));
                 out.push(WithheldSession {
                     tool,
@@ -396,8 +397,7 @@ impl Store {
             } else {
                 (
                     "policy".to_string(),
-                    "stored under a different policy; run `memoryd sync` to reload it"
-                        .to_string(),
+                    "stored under a different policy; run `memoryd sync` to reload it".to_string(),
                 )
             };
             out.push(WithheldSession {
@@ -816,7 +816,10 @@ pub(crate) fn identifier_parts(text: &str) -> String {
     let mut run_start: Option<usize> = None;
     let mut done = false;
     // A sentinel stops the final run.
-    for (at, ch) in text.char_indices().chain(std::iter::once((text.len(), '\0'))) {
+    for (at, ch) in text
+        .char_indices()
+        .chain(std::iter::once((text.len(), '\0')))
+    {
         let ident = ch.is_ascii_alphanumeric() || ch == '_';
         if ident && run_start.is_none() {
             run_start = Some(at);
@@ -877,8 +880,7 @@ fn camel_split(segment: &str) -> Vec<&str> {
         let boundary = (cur.is_ascii_uppercase())
             && (prev.is_ascii_lowercase()
                 || prev.is_ascii_digit()
-                || (prev.is_ascii_uppercase()
-                    && next.is_some_and(|n| n.is_ascii_lowercase())));
+                || (prev.is_ascii_uppercase() && next.is_some_and(|n| n.is_ascii_lowercase())));
         if boundary {
             parts.push(&segment[start..i]);
             start = i;
