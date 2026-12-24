@@ -40,10 +40,13 @@ if len(sys.argv) > 1 and sys.argv[1] == "clippy":
         where = ""
         if spans:
             span = spans[0]
-            where = f"file={span.get('file_name', '')},line={span.get('line_start', 1)}"
+            fname = span.get("file_name", "")
+            short = fname[fname.rfind("/src/") + 1:] if "/src/" in fname else fname
+            where = f"{short}:{span.get('line_start', 1)} "
+        text = where + text
         for i in range(0, max(len(text), 1), 850):
             chunk = text[i : i + 850]
-            print(f"::error{',' + where if where else ''}::{esc('CLIPPY chunk ' + str(i // 850) + ': ' + chunk)}")
+            print(f"::error::{esc('CLIPPY chunk ' + str(i // 850) + ': ' + chunk)}")
     tail = (result.stderr or "")[-4000:] + "\n---STDOUTTAIL---\n" + (result.stdout or "")[-4000:]
     for i in range(0, len(tail), 850):
         chunk = tail[i : i + 850]
