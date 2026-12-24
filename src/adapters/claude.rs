@@ -383,7 +383,7 @@ fn for_each_record(
             number <= MAX_LINES_PER_FILE,
             "source file limit: too many lines"
         );
-        if number % 1024 == 0 {
+        if number.is_multiple_of(1024) {
             ensure!(
                 Instant::now() < deadline,
                 "source file limit: read deadline exceeded"
