@@ -792,7 +792,8 @@ fn mcp_serves_search_recent_and_read_only() {
     assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "memoryd");
 
     // Exactly the three read-only tools (C18).
-    let names: Vec<&str> = by_id(2)["result"]["tools"]
+    let list = by_id(2);
+    let names: Vec<&str> = list["result"]["tools"]
         .as_array()
         .unwrap()
         .iter()
