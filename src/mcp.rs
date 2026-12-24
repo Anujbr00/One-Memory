@@ -287,8 +287,14 @@ fn tool_search(args: &Value, live: &mut Live<'_>, epoch: &str) -> Result<Value> 
     let limit = limit_arg(args, DEFAULT_LIMIT, 100);
     // Undone and tool rows are hidden unless explicitly asked for (M6).
     let options = SearchOptions {
-        include_undone: args.get("include_undone").and_then(Value::as_bool).unwrap_or(false),
-        include_tools: args.get("include_tools").and_then(Value::as_bool).unwrap_or(false),
+        include_undone: args
+            .get("include_undone")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        include_tools: args
+            .get("include_tools")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
     };
     let store = live.store()?;
     let (hits, total) = store.search(epoch, query, limit, options)?;
