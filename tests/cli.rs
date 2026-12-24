@@ -126,9 +126,9 @@ fn init_accepts_a_bare_config_file_name() {
 fn errors_are_reported() {
     let home = tempfile::tempdir().unwrap();
     let h = home.path();
+    // `serve` is built (2B): with stdin at EOF it exits cleanly at once.
     let serve = memoryd(h, &["serve"]);
-    assert!(!serve.status.success());
-    assert!(String::from_utf8_lossy(&serve.stderr).contains("stage 2B"));
+    assert!(serve.status.success(), "{}", String::from_utf8_lossy(&serve.stderr));
 
     let bad = h.join("bad.toml");
     std::fs::write(&bad, "[storag]\n").unwrap();
