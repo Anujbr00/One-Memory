@@ -60,11 +60,7 @@ emitted = 0
 for i in range(1, len(sections) - 1, 2):
     name, body = sections[i], sections[i + 1]
     body = body.split("\n---- ")[0]
-    loc = re.search(r"panicked at ([^:\s]+):(\d+):(\d+)", body)
-    props = ""
-    if loc:
-        props = f"file={loc.group(1)},line={loc.group(2)}"
-    emit(name, body, props)
+    emit(name, body)
     emitted += 1
 for line in out.splitlines():
     if "test result:" in line:
