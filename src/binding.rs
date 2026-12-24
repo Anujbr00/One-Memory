@@ -148,7 +148,10 @@ impl BoundDir {
     }
 
     /// After a read: the bound directory and the entry must still be the
-    /// same file the read started from.
+    /// same file the read started from. Directory identity is device and
+    /// inode only: a sibling created or removed mid-read moves the
+    /// directory's timestamps without swapping the directory, and must not
+    /// invalidate a read that is otherwise stable (M1).
     pub fn check_entry(&self, name: &OsStr, before: &Stamp) -> Result<()> {
         let now = stamp_of(
             &self
@@ -156,7 +159,10 @@ impl BoundDir {
                 .metadata()
                 .with_context(|| format!("reading {}", self.path.display()))?,
         );
-        ensure!(now == self.stamp, "source directory changed while reading");
+        ensure!(
+            now.dev == self.stamp.dev && now.ino == self.stamp.ino,
+            "source directory changed while reading"
+        );
         let entry = self.entry_stamp(name)?;
         ensure!(
             entry.dev == before.dev && entry.ino == before.ino && entry.nlink == 1,
@@ -264,6 +270,19 @@ mod tests {
         fs::write(&spare, "two\n").unwrap();
         fs::rename(&spare, dir.path().join("f.jsonl")).unwrap();
         assert!(bound.check_entry(OsStr::new("f.jsonl"), &stamp).is_err());
+    }
+
+    #[test]
+    fn a_new_sibling_does_not_invalidate_the_directory() {
+        // Creating a sibling moves the directory's mtime/ctime; the bound
+        // directory is still the same directory, so the read stands.
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("f.jsonl"), "{}\n").unwrap();
+        let bound = BoundDir::bind(dir.path()).unwrap();
+        let (_file, stamp) = bound.open_child(OsStr::new("f.jsonl")).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::write(dir.path().join("sibling.jsonl"), "{}\n").unwrap();
+        bound.check_entry(OsStr::new("f.jsonl"), &stamp).unwrap();
     }
 
     #[test]
