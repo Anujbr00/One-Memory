@@ -617,6 +617,36 @@ fn a_damaged_new_session_is_withheld_not_stored() {
 }
 
 #[test]
+fn an_unfinished_last_line_defers_the_whole_session() {
+    let home = Home::new();
+    let app = home.project("app");
+    let records = [
+        user("u1", None, &app, "first part"),
+        assistant("a1", "u1", &app, "second part, still writing"),
+    ];
+    let path = home.session(&app, "77770001", &records);
+    // The second line has no newline yet: it is being written right now.
+    let text = fs::read_to_string(&path).unwrap();
+    fs::write(&path, text.trim_end_matches('\n')).unwrap();
+
+    let out = home.ok(&["sync"]);
+    assert!(out.contains("withheld  1 session"), "{out}");
+    assert_eq!(home.counts().sessions, 0, "no prefix of the session stored");
+    let status = home.ok(&["status"]);
+    assert!(status.contains("77770001"), "{status}");
+    assert!(status.contains("[incomplete]"), "{status}");
+
+    // The writer finishes the line; the next sync stores the whole session.
+    let mut completed = fs::read_to_string(&path).unwrap();
+    completed.push('\n');
+    fs::write(&path, completed).unwrap();
+    let out = home.ok(&["sync"]);
+    assert!(out.contains("loaded    1 session (2 messages)"), "{out}");
+    assert_eq!(home.counts().messages, 2);
+    assert!(!home.ok(&["status"]).contains("withheld"), "status");
+}
+
+#[test]
 fn rewound_messages_are_kept_and_marked() {
     let home = Home::new();
     let app = home.project("app");
