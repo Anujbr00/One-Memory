@@ -2,7 +2,10 @@
 
 **Proposal for approval · 24 December 2026 · Product release V1**
 
-Status: approved in principle on 24 December 2026, pending full-plan approval. No code has been changed.
+Status: **fully approved on 24 December 2026, with the amendments in section 7
+(approval record)**. All of C1–C26 and both approval-in-principle conditions are
+approved. The next step is the Phase A safety foundations only, stopping before
+search and the MCP server.
 
 This revision starts from `memoryd` at `origin/main` commit `bc08d27` and its `docs/plan.md`. It does not replace the existing crate or database. It revises the v1.8 Rust plan around six decisions:
 
@@ -18,7 +21,9 @@ Approval in principle was given on 24 December 2026 for the listed choices, with
 - Remove `VACUUM` from the forget purge only after a test proves that forgotten text is gone from the database, FTS and WAL files without it. If the test fails, keep `VACUUM` or add another purge step.
 - Damaged or partial refreshes must be handled safely in the first release. Keep the prior snapshot, withhold the affected session, report the failure, and never remove rows because a source is damaged or partial.
 
-No code has been changed. This document is for full approval before any implementation.
+See section 7 for the approval record. Implementation is limited to the Phase A
+safety foundations listed there; search and MCP follow only after they are done
+and reported.
 
 ## 1. Audit of memoryd at origin/main (bc08d27)
 
@@ -290,3 +295,87 @@ Approve or change each item. Items marked **recommended** are my proposed choice
 - Backup, restore and machine sync remain open gates for later phases, not hidden first-release claims.
 
 Stop here for full approval of the plan before any implementation. No code will be written until the full plan is approved.
+
+## 7. Approval record (24 December 2026)
+
+**Decision: C1–C26 approved, and both approval-in-principle conditions approved**
+(the `VACUUM` condition in C9 and the damaged/partial-refresh condition in C17),
+with three amendments. Where an amendment differs from the recommendation, the
+amendment governs.
+
+### Amendment to C10 — search must find parts of identifiers
+
+Approved tokenizer stays `unicode61 remove_diacritics 0 tokenchars '_'` (no
+stemming; `replace_rows` is one exact token). On top of that, identifier parts
+are indexed (proposal, to be tested at the FTS level before any search command):
+
+- Add `messages.search_parts`, generated in Rust from the **redacted** body:
+  take identifier-like runs (`[A-Za-z0-9_]+`), split each on `_` and on
+  camelCase/acronym boundaries, lowercase the parts, deduplicate, and bound the
+  result (part count and total length).
+- `messages_fts` gains a second indexed column, `parts`, fed by triggers from
+  `messages.search_parts`. Content and parts are maintained together, so FTS
+  `rebuild`/`integrity-check` remain meaningful.
+- So a row containing `replace_rows` matches the exact query `replace_rows`
+  (content column), the part queries `replace` and `rows` (parts column), and
+  `replace rows` as separate terms. This deliberately supersedes the earlier
+  v1.7 note that `user_id` should not match `user id`: parts matching is
+  approved behaviour; exact-token preference is a ranking concern for the search
+  phase.
+- Migration `0003` backfills parts for pre-existing rows with
+  `replace(content, '_', ' ')` (underscore parts; camelCase parts appear when a
+  session is next reloaded), rebuilds `messages_fts` with the new tokenizer,
+  and re-redaction recomputes parts from the rewritten content. Parts are
+  derived only from redacted text, never written separately from it.
+
+### Amendment to C17 — withheld sessions are reported, with the reason
+
+A damaged, partial, unstable or policy-mismatched refresh keeps the prior
+snapshot, withholds the session, and records a quarantine entry (category,
+bounded redacted detail, locator, first line where known, attempts, times).
+
+- `memoryd status` (read-only) lists every withheld session as `tool:id` with
+  its category/reason, locator and since-when, plus policy-mismatched sessions
+  even when the source is gone.
+- The later `memoryd search` and MCP `search`/`recent`/`read` results must use
+  the same withheld list and report withheld sessions and why, instead of
+  silently omitting them. Search/MCP themselves are *not* built in the
+  foundations step; the shared `Store` withheld/visibility helper is.
+
+### Amendment/clarification to C18 — MCP is exactly three read-only tools
+
+When built (stage 2B, after the foundations), `serve` exposes only `search`,
+`recent` and `read`, all read-only. No other MCP tools, and no tool can sync,
+forget, write or change config.
+
+### Phase A safety foundations (build now, then stop)
+
+In small commits, each with tests, synthetic data only:
+
+1. Schema `0003` in place: store control (store id + generation), session
+   locator/policy epoch/quality, message source line/block, body hash, record
+   key and `search_parts`; quarantine table; `synchronous=FULL`.
+2. Rebuilt `messages_fts` per amended C10, with identifier-parts tests.
+3. Shared/exclusive locks; read-only store open; read-only `status` and
+   forget-listing that create no database files and run no migration.
+4. Tool-output bodies off by default (C7) as part of the policy epoch; flipping
+   the setting withholds mismatched sessions until an approved reload.
+5. Withholding of incomplete/failed refreshes (C17 + condition), quarantine
+   entries, retry of the same input, and `status` reporting of withheld sessions.
+6. `forget` preview outside the lock with generation/store/policy recheck (C13);
+   purge without automatic `VACUUM` only if the existing byte-scan tests pass
+   without it (C9 condition), otherwise `VACUUM` stays and this section is
+   corrected.
+7. Claude stable reads and limits (C15/C16, scoped): no-follow regular-file
+   opens, single-link check, byte hashing and before/after stat checks across
+   both passes, unfinished last line defers publication, 4 MiB line cap drained
+   in bounded chunks, JSON depth/node and per-record block caps, per-file
+   line/size caps, per-session message cap.
+8. Redaction bounds and replacement counts by category (C14, scoped): cap the
+   number/length of user patterns; keep counts by rule category.
+
+**Stop before search/MCP.** Not in this step: `memoryd search`, `serve`/MCP,
+other adapters, backup/restore, machine sync, packaging. Known residuals to
+finish before any private import: directory-descriptor root binding, deadline /
+free-space / temp-byte budgets, a final assembled-string redaction scan, and
+the search-side surface for withheld reporting (same helper, built in 2B).
