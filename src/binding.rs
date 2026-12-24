@@ -210,7 +210,6 @@ fn open_at(dirfd: Option<libc::c_int>, name: CString, flags: libc::c_int) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
 
     #[test]
     fn binds_a_directory_and_opens_children() {
