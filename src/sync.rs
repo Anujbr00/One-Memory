@@ -114,6 +114,7 @@ pub fn run(
     }
 
     let mut budget = Budget::new();
+    let store_home = store.path().parent().and_then(|d| fs::canonicalize(d).ok());
     let store_dir = store
         .path()
         .parent()
@@ -133,7 +134,12 @@ pub fn run(
             break;
         }
         // Folders seen now and folders `init` saw.
-        let (files, unreadable) = find(tool, &[env, &remembered], &mut budget)?;
+        let (files, unreadable) = find(
+            tool,
+            &[env, &remembered],
+            &mut budget,
+            store_home.as_deref(),
+        )?;
         if files.is_empty() && unreadable.is_empty() {
             continue;
         }
@@ -245,7 +251,20 @@ fn skipped_line(at: Option<&str>) -> Option<i64> {
 
 /// Every file matching the tool's patterns under any of `envs`, and the paths
 /// that couldn't be listed.
-fn find(tool: &Tool, envs: &[Env], budget: &mut Budget) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+fn find(
+    tool: &Tool,
+    envs: &[Env],
+    budget: &mut Budget,
+    store_dir: Option<&Path>,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    // Roots that must never be read from: the home directory itself, and
+    // anything overlapping the store's own folder (plan v1.7 root rules).
+    // Discovery hands candidates to the adapter, whose directory binding
+    // refuses symlinked components; these checks refuse by identity.
+    let home_dir = envs
+        .iter()
+        .find_map(|env| env("HOME"))
+        .and_then(|home| fs::canonicalize(home).ok());
     let options = MatchOptions {
         require_literal_separator: true,
         ..MatchOptions::new()
@@ -269,6 +288,17 @@ fn find(tool: &Tool, envs: &[Env], budget: &mut Budget) -> Result<(Vec<PathBuf>,
                             && let Ok(real) = fs::canonicalize(&path)
                             && real.is_file()
                         {
+                            let parent = real.parent().unwrap_or(&real);
+                            let forbidden = home_dir.as_deref() == Some(parent)
+                                || store_dir.is_some_and(|dir| {
+                                    parent == dir
+                                        || parent.starts_with(dir)
+                                        || dir.starts_with(parent)
+                                });
+                            if forbidden {
+                                unreadable.insert(path.clone());
+                                continue;
+                            }
                             if files.contains_key(&real) {
                                 continue;
                             }
