@@ -228,16 +228,20 @@ fn stamp_of(meta: &fs::Metadata) -> Stamp {
     }
 }
 
+/// The context attached to a source-read error.
+fn reading(path: &Path) -> String {
+    format!("reading {}", path.display())
+}
+
 /// Opens a source file without following links, and stamps the descriptor.
 /// Only regular, single-link files within the size limit are accepted.
 fn open_stable(path: &Path) -> Result<(File, Stamp)> {
-    let context = || format!("reading {}", path.display());
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(OPEN_FLAGS)
         .open(path)
-        .with_context(&context)?;
-    let meta = file.metadata().with_context(&context)?;
+        .with_context(|| reading(path))?;
+    let meta = file.metadata().with_context(|| reading(path))?;
     let stamp = stamp_of(&meta);
     ensure!(
         meta.is_file() && stamp.nlink == 1,
@@ -254,13 +258,12 @@ fn open_stable(path: &Path) -> Result<(File, Stamp)> {
 /// After EOF: the descriptor, the bytes read and the directory entry must
 /// still be the same file with the same stamps and size (C16).
 fn check_stable(path: &Path, file: &File, before: &Stamp, bytes: u64) -> Result<()> {
-    let context = || format!("reading {}", path.display());
-    let after = stamp_of(&file.metadata().with_context(context)?);
+    let after = stamp_of(&file.metadata().with_context(|| reading(path))?);
     ensure!(
         after == *before && after.size == bytes,
         "source file changed while reading"
     );
-    let entry = fs::symlink_metadata(path).with_context(&context)?;
+    let entry = fs::symlink_metadata(path).with_context(|| reading(path))?;
     ensure!(
         !entry.file_type().is_symlink(),
         "source file changed while reading"
@@ -276,10 +279,9 @@ fn check_stable(path: &Path, file: &File, before: &Stamp, bytes: u64) -> Result<
 /// Drains the rest of an oversized line in bounded chunks, hashing the
 /// discarded tail like every other consumed byte.
 fn drain_line(reader: &mut BufReader<File>, hasher: &mut Sha256, path: &Path) -> Result<u64> {
-    let context = || format!("reading {}", path.display());
     let mut total = 0u64;
     loop {
-        let chunk = reader.fill_buf().with_context(&context)?;
+        let chunk = reader.fill_buf().with_context(|| reading(path))?;
         if chunk.is_empty() {
             return Ok(total);
         }
@@ -346,7 +348,6 @@ fn for_each_record(
     path: &Path,
     mut each: impl FnMut(u64, Value) -> Result<()>,
 ) -> Result<ReadStats> {
-    let context = || format!("reading {}", path.display());
     let (file, before) = open_stable(path)?;
     let mut reader = BufReader::new(file);
     let mut hasher = Sha256::new();
@@ -360,7 +361,7 @@ fn for_each_record(
         let read = (&mut reader)
             .take(MAX_RECORD + 1)
             .read_until(b'\n', &mut buffer)
-            .with_context(&context)?;
+            .with_context(|| reading(path))?;
         if read == 0 {
             break;
         }
