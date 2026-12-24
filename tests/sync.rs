@@ -647,6 +647,27 @@ fn an_unfinished_last_line_defers_the_whole_session() {
 }
 
 #[test]
+fn status_reports_redaction_counts_by_category() {
+    let home = Home::new();
+    let app = home.project("app");
+    let token = format!("sk-ant-api03-{}", "Ab1Cd2Ef3G".repeat(4));
+    home.session(
+        &app,
+        "88880001",
+        &[user("u1", None, &app, &format!("deploy with {token} now"))],
+    );
+    home.ok(&["sync"]);
+    assert!(!home.data_contains(&token), "the token is not stored");
+    let status = home.ok(&["status"]);
+    assert!(status.contains("redacted  1 (token 1)"), "{status}");
+
+    // An unchanged session is not re-read, so nothing is counted twice.
+    home.ok(&["sync"]);
+    let status = home.ok(&["status"]);
+    assert!(status.contains("redacted  1 (token 1)"), "{status}");
+}
+
+#[test]
 fn rewound_messages_are_kept_and_marked() {
     let home = Home::new();
     let app = home.project("app");

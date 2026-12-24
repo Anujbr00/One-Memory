@@ -204,6 +204,15 @@ fn status(out: &mut impl Write, config_file: &Path, registry_file: &Path) -> Res
         .and_then(|millis| millis.parse::<i64>().ok())
         .map(time::date_time);
     writeln!(out, "synced    {}", synced.as_deref().unwrap_or("never"))?;
+    let redacted = store.redaction_totals()?;
+    let total: u64 = redacted.iter().map(|(_, hits)| hits).sum();
+    if total > 0 {
+        let parts: Vec<String> = redacted
+            .iter()
+            .map(|(name, hits)| format!("{name} {hits}"))
+            .collect();
+        writeln!(out, "redacted  {total} ({})", parts.join(", "))?;
+    }
     if store.purge_pending()? {
         writeln!(
             out,
