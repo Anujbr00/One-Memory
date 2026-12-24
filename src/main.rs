@@ -16,7 +16,7 @@ use memoryd::lock::{self, Lock};
 use memoryd::paths::{self, process_env};
 use memoryd::redact::Redactor;
 use memoryd::registry::{self, Registry};
-use memoryd::{sync, time};
+use memoryd::{mcp, sync, time};
 
 /// Shared, local memory for AI coding agents.
 #[derive(Parser)]
@@ -111,7 +111,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Sync => run_sync(out, &config_file, &registry_file),
         Command::Search(args) => search(out, &config_file, &args),
         Command::Forget(args) => forget(out, &config_file, &args),
-        Command::Serve => bail!("`serve` is not built yet; it arrives in stage 2B"),
+        Command::Serve => serve(&config_file),
     }
 }
 
@@ -329,6 +329,16 @@ fn run_sync(out: &mut impl Write, config_file: &Path, registry_file: &Path) -> R
 
 /// `memoryd search`: read-only, and withheld sessions are reported with
 /// their reasons instead of being silently omitted (C17).
+/// `memoryd serve`: the read-only MCP tools over stdio (C18). Configuration
+/// errors fail before the loop; per-request errors stay inside it.
+fn serve(config_file: &Path) -> Result<()> {
+    let config = Config::load(config_file)?;
+    let database = config.database_path(&process_env)?;
+    let redactor = Redactor::new(&config.privacy.redact_patterns)?;
+    let epoch = policy_epoch(redactor.version(), config.privacy.store_tool_output);
+    mcp::serve(&database, &epoch)
+}
+
 fn search(out: &mut impl Write, config_file: &Path, args: &SearchArgs) -> Result<()> {
     let config = Config::load(config_file)?;
     let database = config.database_path(&process_env)?;
