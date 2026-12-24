@@ -2109,6 +2109,22 @@ fn init_records_where_the_sources_are() {
 }
 
 #[test]
+fn stored_bodies_are_capped_at_256_kib() {
+    // M5/plan limits: no stored body exceeds 256 KiB, however long the
+    // source text is; both ends survive, marked.
+    let home = Home::new();
+    let app = home.project("app");
+    let body = format!("headmarker {} tailmarker", "filler ".repeat(90_000));
+    home.session(&app, "aaaa1111", &[user("u1", None, &app, &body)]);
+    home.ok(&["sync"]);
+    let longest: i64 = home.query("SELECT max(length(content)) FROM messages");
+    assert!(longest <= 256 * 1024, "stored body is {longest} bytes");
+    assert!(home.data_contains("headmarker"));
+    assert!(home.data_contains("tailmarker"));
+    assert!(home.data_contains("bytes cut"));
+}
+
+#[test]
 fn a_large_transcript_is_streamed() {
     let home = Home::new();
     let app = home.project("big");
