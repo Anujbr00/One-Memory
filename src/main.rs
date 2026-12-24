@@ -288,6 +288,13 @@ fn run_sync(out: &mut impl Write, config_file: &Path, registry_file: &Path) -> R
             report.excluded, report.forgotten
         )?;
     }
+    if report.withheld > 0 {
+        writeln!(
+            out,
+            "withheld  {} (damaged or incomplete sources; prior copies kept, see `memoryd status`)",
+            plural(report.withheld, "session")
+        )?;
+    }
     if report.failed > 0 || report.skipped_records > 0 {
         writeln!(
             out,

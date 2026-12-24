@@ -41,6 +41,9 @@ pub struct Report {
     pub forgotten: usize,
     pub failed: usize,
     pub skipped_records: u32,
+    /// Sessions whose refresh was damaged or incomplete: prior snapshot kept,
+    /// session withheld, retry next sync.
+    pub withheld: usize,
     /// Stored values rewritten because the redaction rules changed.
     pub redacted: usize,
     /// Tools with sessions here that nothing reads yet.
@@ -139,9 +142,12 @@ pub fn run(
         };
         for session in sessions {
             match caught(|| loader.load(store, &tool.id, adapter, &session)) {
-                Ok(Outcome::Loaded { messages, skipped }) => {
+                Ok(Outcome::Loaded { messages }) => {
                     report.loaded += 1;
                     report.messages += messages;
+                }
+                Ok(Outcome::Withheld { skipped }) => {
+                    report.withheld += 1;
                     report.skipped_records += skipped;
                 }
                 Ok(Outcome::Unchanged) => report.unchanged += 1,
@@ -150,6 +156,17 @@ pub fn run(
                 Ok(Outcome::Empty) => {}
                 Err(error) => {
                     report.failed += 1;
+                    if error == "the reader crashed on this file" {
+                        loader.withhold_session(
+                            store,
+                            &tool.id,
+                            &session,
+                            "unreadable",
+                            &loader.redactor.text(&error),
+                            None,
+                            None,
+                        )?;
+                    }
                     loader.record_failure(store, tool, adapter, &session.files[0], &error)?;
                 }
             }
@@ -178,6 +195,28 @@ fn caught<T>(work: impl FnOnce() -> Result<T>) -> Result<T, String> {
         Ok(Err(e)) => Err(format!("{e:#}")),
         Err(_) => Err("the reader crashed on this file".to_string()),
     }
+}
+
+/// The quarantine category for an adapter error, from its (positional) text.
+fn category_for(detail: &str) -> &'static str {
+    if detail.contains("unfinished") {
+        "incomplete"
+    } else if detail.contains("changed") {
+        "changed"
+    } else if detail.contains("limit")
+        || detail.contains("too large")
+        || detail.contains("too many")
+    {
+        "limit"
+    } else {
+        "unreadable"
+    }
+}
+
+/// The line number in a `line N` position, for the quarantine record.
+fn skipped_line(at: Option<&str>) -> Option<i64> {
+    at.and_then(|text| text.strip_prefix("line "))
+        .and_then(|number| number.parse().ok())
 }
 
 /// Every file matching the tool's patterns under any of `envs`, and the paths
@@ -225,6 +264,11 @@ fn find(tool: &Tool, envs: &[Env]) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
 enum Outcome {
     Loaded {
         messages: usize,
+    },
+    /// Damaged or incomplete source: nothing from this read was published,
+    /// the prior snapshot (if any) is kept and withheld, and the same input
+    /// is retried on the next sync.
+    Withheld {
         skipped: u32,
     },
     Unchanged,
@@ -293,40 +337,61 @@ impl Loader<'_> {
             Ok(loaded) => loaded,
             // Dropping the writer undoes whatever it wrote.
             Err(e) if e.is::<Excluded>() => return Ok(Outcome::Excluded),
-            Err(e) => return Err(e),
+            Err(e) => {
+                let detail = format!("{e:#}");
+                let cwd = writer.cwd.clone();
+                drop(writer);
+                self.withhold_session(
+                    store,
+                    tool,
+                    session,
+                    category_for(&detail),
+                    &self.redactor.text(&detail),
+                    cwd.as_deref(),
+                    None,
+                )?;
+                return Err(e);
+            }
         };
+        if loaded.skipped > 0 {
+            // C17: publish nothing from a damaged or partial read. Dropping
+            // the writer rolls its transaction back, so the prior snapshot
+            // (if any) is untouched; quarantine withholds the session, and
+            // the stored fingerprint still names the last clean read, so the
+            // same damaged input is retried next time.
+            let detail = self.redactor.text(&format!(
+                "{} records could not be read, the first at {}",
+                loaded.skipped,
+                loaded.skipped_at.as_deref().unwrap_or("?"),
+            ));
+            let cwd = writer.cwd.clone();
+            let skipped = loaded.skipped;
+            let line = skipped_line(loaded.skipped_at.as_deref());
+            drop(writer);
+            self.withhold_session(
+                store,
+                tool,
+                session,
+                "incomplete",
+                &detail,
+                cwd.as_deref(),
+                line,
+            )?;
+            return Ok(Outcome::Withheld { skipped });
+        }
         if writer.messages == 0 && previous.is_none() {
             return Ok(Outcome::Empty);
         }
 
-        let note = loaded.skipped_at.as_ref().map(|position| {
-            self.redactor.text(&format!(
-                "{} records could not be read, the first at {position}",
-                loaded.skipped
-            ))
-        });
-        // Claude Code names a folder after the project's path, spelt so that a
-        // token in it can slip past its pattern: then keep only the file name.
-        let secret_cwd = writer
-            .cwd
-            .as_deref()
-            .is_some_and(|cwd| self.redactor.text(cwd).as_str() != cwd);
-        let locator = session.files.first().map(|path| {
-            let shown = match path.file_name() {
-                Some(name) if secret_cwd => Path::new(name),
-                _ => path,
-            };
-            self.redactor.text(&shown.to_string_lossy())
-        });
+        let locator = session
+            .files
+            .first()
+            .map(|path| self.shown_path(path, writer.cwd.as_deref()));
         for path in &session.files {
-            let shown = match path.file_name() {
-                Some(name) if secret_cwd => Path::new(name),
-                _ => path,
-            };
-            let shown = self.redactor.text(&shown.to_string_lossy());
+            let shown = self.shown_path(path, writer.cwd.as_deref());
             writer
                 .session
-                .source(&shown, &fingerprint, adapter.version(), note.as_ref())?;
+                .source(&shown, &fingerprint, adapter.version(), None)?;
         }
         let project = writer.cwd.as_deref().map(|cwd| {
             let root = project::repo_root(Path::new(cwd), self.home);
@@ -352,10 +417,48 @@ impl Loader<'_> {
         };
         let messages = writer.messages;
         writer.session.finish(&meta)?;
-        Ok(Outcome::Loaded {
-            messages,
-            skipped: loaded.skipped,
-        })
+        Ok(Outcome::Loaded { messages })
+    }
+
+    /// Records a withheld session with its reason. `detail` must already be
+    /// redacted and positional (no file content).
+    #[allow(clippy::too_many_arguments)]
+    fn withhold_session(
+        &self,
+        store: &Store,
+        tool: &str,
+        session: &SessionRef,
+        category: &str,
+        detail: &Redacted,
+        cwd: Option<&str>,
+        source_line: Option<i64>,
+    ) -> Result<()> {
+        let id = self.redactor.id(&session.external_id);
+        let locator = session
+            .files
+            .first()
+            .map_or_else(|| self.redactor.text(""), |path| self.shown_path(path, cwd));
+        store.withhold(
+            tool,
+            &id,
+            &locator,
+            category,
+            detail,
+            &self.policy_epoch,
+            source_line,
+        )
+    }
+
+    /// A path as it may be stored: Claude Code names a folder after the
+    /// project's path, spelt so that a token in it can slip past its pattern;
+    /// then keep only the file name.
+    fn shown_path(&self, path: &Path, cwd: Option<&str>) -> Redacted {
+        let secret_cwd = cwd.is_some_and(|cwd| self.redactor.text(cwd).as_str() != cwd);
+        let shown = match path.file_name() {
+            Some(name) if secret_cwd => Path::new(name),
+            _ => path,
+        };
+        self.redactor.text(&shown.to_string_lossy())
     }
 
     fn record_failure(
