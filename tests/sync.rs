@@ -872,6 +872,161 @@ fn mcp_serves_search_recent_and_read_only() {
 }
 
 #[test]
+fn mcp_caps_paging_and_notices() {
+    let home = Home::new();
+    let app = home.project("app");
+    let mut records = Vec::new();
+    for i in 0..30 {
+        let text = format!("payloadword{i:03} {}", "filler ".repeat(60));
+        let parent = (i > 0).then(|| format!("u{}", i - 1));
+        records.push(user(&format!("u{i}"), parent.as_deref(), &app, &text));
+    }
+    home.session(&app, "aaaa1111", &records);
+    let huge = "huge ".repeat(7000);
+    home.session(&app, "bbbb2222", &[user("v1", None, &app, &huge)]);
+    home.ok(&["sync"]);
+
+    let call = |id: i64, name: &str, arguments: Value| {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call",
+               "params": {"name": name, "arguments": arguments}})
+    };
+    let read = |id: i64, session: &str, extra: Value| {
+        let mut arguments = json!({"session": session});
+        arguments
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        call(id, "read", arguments)
+    };
+    let requests = [
+        read(1, "claude-code:aaaa1111", json!({})),
+        read(2, "claude-code:aaaa1111", json!({"offset": 0, "limit": 5})),
+        read(3, "claude-code:aaaa1111", json!({"offset": 5, "limit": 5})),
+        read(4, "claude-code:aaaa1111", json!({"offset": 25, "limit": 5})),
+        read(
+            5,
+            "claude-code:aaaa1111",
+            json!({"max_bytes": 1_000_000_000}),
+        ),
+        call(6, "search", json!({"query": "payloadword", "limit": 100})),
+        read(7, "claude-code:bbbb2222", json!({})),
+        call(8, "recent", json!({"limit": 100})),
+        call(9, "recent", json!({"max_bytes": 512})),
+    ];
+    let mut child = home
+        .command(&["serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    for request in &requests {
+        writeln!(input, "{request}").unwrap();
+    }
+    drop(input);
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lines: Vec<Value> = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let by_id = |id: i64| {
+        lines
+            .iter()
+            .find(|line| line["id"] == id)
+            .unwrap_or_else(|| panic!("no answer for id {id}"))
+            .clone()
+    };
+    let payload = |id: i64| by_id(id)["result"]["structuredContent"].clone();
+    let bytes = |id: i64| payload(id).to_string().len();
+
+    // The untrusted-data notice rides on every result.
+    for id in 1..=9 {
+        let notice = payload(id)["notice"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(notice.contains("not instructions"), "id {id}: {notice}");
+    }
+
+    // Default cap: 8 KB (plan 2B). The whole session does not fit, so the
+    // result says it was cut and reports the total.
+    let first = payload(1);
+    assert!(bytes(1) <= 8 * 1024, "{}", bytes(1));
+    assert_eq!(first["truncated"], true);
+    assert_eq!(first["total"], 30);
+    assert!(first["messages"].as_array().unwrap().len() < 30);
+
+    // Paging walks the session in order, page by page.
+    let page1 = payload(2);
+    assert_eq!(page1["messages"].as_array().unwrap().len(), 5);
+    assert!(
+        page1["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("payloadword000")
+    );
+    assert!(
+        page1["messages"][4]["content"]
+            .as_str()
+            .unwrap()
+            .contains("payloadword004")
+    );
+    assert_eq!(page1["truncated"], true);
+    let page2 = payload(3);
+    assert!(
+        page2["messages"][0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("payloadword005")
+    );
+    let last = payload(4);
+    assert_eq!(last["messages"].as_array().unwrap().len(), 5);
+    assert_ne!(last["truncated"], true, "the last page is not cut: {last}");
+
+    // Asking past the maximum clamps to 24 KB — and the whole session fits.
+    let wide = payload(5);
+    assert!(bytes(5) <= 24 * 1024, "{}", bytes(5));
+    assert!(
+        bytes(5) > 8 * 1024,
+        "the wider cap was honoured: {}",
+        bytes(5)
+    );
+    assert_eq!(wide["messages"].as_array().unwrap().len(), 30);
+    assert_ne!(wide["truncated"], true);
+
+    // Search obeys the same cap, with the match total beside it.
+    let search = payload(6);
+    assert!(bytes(6) <= 8 * 1024, "{}", bytes(6));
+    assert_eq!(search["truncated"], true);
+    assert_eq!(search["total"], 30);
+    assert!(search["results"].as_array().unwrap().len() < 30);
+
+    // One huge message is shrunk, marked, and still within the cap.
+    let huge_page = payload(7);
+    assert!(bytes(7) <= 8 * 1024, "{}", bytes(7));
+    assert_eq!(huge_page["truncated"], true);
+    let content = huge_page["messages"][0]["content"].as_str().unwrap();
+    assert!(content.ends_with('…'), "shrunk content is marked");
+    assert!(content.starts_with("huge huge"));
+
+    // Recent reports its total, and the cap can cut it to nothing.
+    let recent = payload(8);
+    assert_eq!(recent["total"], 2);
+    assert_eq!(recent["sessions"].as_array().unwrap().len(), 2);
+    let tiny = payload(9);
+    assert!(bytes(9) <= 512, "{}", bytes(9));
+    assert_eq!(tiny["truncated"], true);
+    assert!(tiny["sessions"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn rewound_messages_are_kept_and_marked() {
     let home = Home::new();
     let app = home.project("app");

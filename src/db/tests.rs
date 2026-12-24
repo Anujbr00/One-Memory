@@ -390,16 +390,20 @@ fn search_finds_identifier_parts_and_hides_withheld() {
 
     // Amended C10 at the store level: parts, exact tokens, and no stemming.
     for query in ["replace", "rows", "replace_rows", "http", "get"] {
-        let hits = store.search("e1", query, 10).unwrap();
+        let (hits, total) = store.search("e1", query, 10).unwrap();
         assert_eq!(hits.len(), 1, "{query}");
+        assert_eq!(total, 1, "{query}");
         assert_eq!(hits[0].external_id, "x");
         assert!(hits[0].excerpt.contains("replace_rows"), "{query}");
     }
     assert!(
-        store.search("e1", "row", 10).unwrap().is_empty(),
+        store.search("e1", "row", 10).unwrap().0.is_empty(),
         "no stemming"
     );
-    assert_eq!(store.search("other-epoch", "replace", 10).unwrap().len(), 0);
+    assert_eq!(
+        store.search("other-epoch", "replace", 10).unwrap().0.len(),
+        0
+    );
 
     // Quarantined: invisible to search, recent and read alike, but reported.
     conn.execute(
@@ -408,11 +412,11 @@ fn search_finds_identifier_parts_and_hides_withheld() {
         [],
     )
     .unwrap();
-    assert!(store.search("e1", "replace", 10).unwrap().is_empty());
+    assert!(store.search("e1", "replace", 10).unwrap().0.is_empty());
     assert!(store.recent("e1", 10).unwrap().is_empty());
     assert!(
         store
-            .session_messages("e1", "claude-code", "x", 10)
+            .session_messages("e1", "claude-code", "x", 0, 10)
             .unwrap()
             .is_none()
     );
@@ -438,16 +442,24 @@ fn read_returns_messages_in_order_and_recent_is_newest_first() {
     assert_eq!(recent.len(), 2);
     assert_eq!(recent[0].external_id, "y");
 
-    let messages = store
-        .session_messages("e1", "claude-code", "x", 10)
+    let (messages, total) = store
+        .session_messages("e1", "claude-code", "x", 0, 10)
         .unwrap()
         .unwrap();
     assert_eq!(messages.len(), 2);
+    assert_eq!(total, 2);
+    // Paging: the second page holds the second message only.
+    let (page, _) = store
+        .session_messages("e1", "claude-code", "x", 1, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].content, "second");
     assert_eq!(messages[0].content, "first");
     assert_eq!(messages[1].role, "assistant");
     assert!(
         store
-            .session_messages("e1", "claude-code", "nope", 10)
+            .session_messages("e1", "claude-code", "nope", 0, 10)
             .unwrap()
             .is_none()
     );
