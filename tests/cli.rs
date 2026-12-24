@@ -128,7 +128,11 @@ fn errors_are_reported() {
     let h = home.path();
     // `serve` is built (2B): with stdin at EOF it exits cleanly at once.
     let serve = memoryd(h, &["serve"]);
-    assert!(serve.status.success(), "{}", String::from_utf8_lossy(&serve.stderr));
+    assert!(
+        serve.status.success(),
+        "{}",
+        String::from_utf8_lossy(&serve.stderr)
+    );
 
     let bad = h.join("bad.toml");
     std::fs::write(&bad, "[storag]\n").unwrap();
