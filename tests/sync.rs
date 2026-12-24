@@ -669,6 +669,51 @@ fn status_reports_redaction_counts_by_category() {
 }
 
 #[test]
+fn search_finds_identifier_parts_and_reports_withheld() {
+    let home = Home::new();
+    let app = home.project("app");
+    // Before anything is stored, search says so and creates nothing.
+    let out = home.ok(&["search", "replace"]);
+    assert!(out.contains("nothing is stored yet"), "{out}");
+    assert!(!home.database().exists());
+
+    home.session(
+        &app,
+        "aaaa1111",
+        &[user(
+            "u1",
+            None,
+            &app,
+            "call replace_rows to flatten the list",
+        )],
+    );
+    // A damaged new session: withheld, with its reason.
+    let broken = home.transcript(&app, "bbbb2222");
+    fs::write(&broken, "{broken\n").unwrap();
+    home.ok(&["sync"]);
+
+    // Amended C10 through the CLI: parts and the whole identifier.
+    for query in ["replace", "rows", "replace_rows"] {
+        let out = home.ok(&["search", query]);
+        assert!(out.contains("claude-code:aaaa1111"), "{query}: {out}");
+        assert!(out.contains("replace_rows"), "{query}: {out}");
+        // Withheld reporting rides along (C17).
+        assert!(out.contains("withheld  1 session"), "{query}: {out}");
+        assert!(out.contains("bbbb2222"), "{query}: {out}");
+        assert!(out.contains("[incomplete]"), "{query}: {out}");
+    }
+    // No stemming, and every word must match.
+    assert!(home.ok(&["search", "row"]).contains("no matches"));
+    assert!(home.ok(&["search", "flatten"]).contains("aaaa1111"));
+    let both = home.ok(&["search", "flatten", "list"]);
+    assert!(both.contains("aaaa1111"), "{both}");
+    assert!(
+        home.ok(&["search", "flatten", "absentword"])
+            .contains("no matches")
+    );
+}
+
+#[test]
 fn rewound_messages_are_kept_and_marked() {
     let home = Home::new();
     let app = home.project("app");
