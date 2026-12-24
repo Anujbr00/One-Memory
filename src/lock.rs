@@ -82,7 +82,11 @@ pub fn acquire_shared_if_present(data_dir: &Path, timeout: Duration) -> Result<O
 fn lock_file(data_dir: &Path, create: bool) -> Result<(PathBuf, File)> {
     let path = data_dir.join("sync.lock");
     let mut options = OpenOptions::new();
-    options.read(true).write(create).create(create).truncate(false);
+    options
+        .read(true)
+        .write(create)
+        .create(create)
+        .truncate(false);
     if create {
         options.mode(0o600);
     }
@@ -99,8 +103,7 @@ mod tests {
     #[test]
     fn shared_lock_waits_for_the_writer_and_creates_nothing_when_absent() {
         let dir = tempfile::tempdir().unwrap();
-        let absent =
-            acquire_shared_if_present(dir.path(), Duration::from_millis(10)).unwrap();
+        let absent = acquire_shared_if_present(dir.path(), Duration::from_millis(10)).unwrap();
         assert!(absent.is_none());
         assert!(!dir.path().join("sync.lock").exists());
 
