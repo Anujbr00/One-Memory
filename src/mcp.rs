@@ -1,7 +1,7 @@
-//! MCP over stdio (stage 2B, C18): exactly three read-only tools —
-//! `search`, `recent`, `read`. No network and no writes: calls read through
+//! MCP over stdio (stage 2B, C18): four read-only tools —
+//! `search`, `recent`, `read`, `inventory`. No network and no writes: calls read through
 //! a cached read-only connection (refreshed when the store changes), and every
-//! result reports withheld sessions with their reasons (C17) instead of
+//! memory result reports withheld sessions with their reasons (C17) instead of
 //! silently omitting them. Stdout is the protocol channel; nothing else
 //! may print there.
 
@@ -89,9 +89,23 @@ fn next_line(stdin: &mut io::StdinLock<'_>) -> Result<RequestLine> {
 /// Serves until stdin closes. `database` is the store path; `epoch` is the
 /// current policy epoch, against which withheld sessions are judged.
 pub fn serve(database: &Path, epoch: &str, redactor: &Redactor) -> Result<()> {
+    serve_with_registry(
+        database,
+        epoch,
+        redactor,
+        crate::registry::Registry::builtin()?,
+    )
+}
+
+pub fn serve_with_registry(
+    database: &Path,
+    epoch: &str,
+    redactor: &Redactor,
+    registry: crate::registry::Registry,
+) -> Result<()> {
     let mut stdin = io::stdin().lock();
     let mut out = BufWriter::new(io::stdout().lock());
-    let mut live = Live::new(database);
+    let mut live = Live::new(database, registry);
     loop {
         match next_line(&mut stdin)? {
             RequestLine::Eof => break,
@@ -123,14 +137,16 @@ fn stamp_of(path: &Path) -> Option<Stamp> {
 
 /// The cached read connection, refreshed when the live files change.
 struct Live<'a> {
+    registry: crate::registry::Registry,
     database: &'a Path,
     store: Option<Store>,
     stamp: Option<(Option<Stamp>, Option<Stamp>)>,
 }
 
 impl<'a> Live<'a> {
-    fn new(database: &'a Path) -> Live<'a> {
+    fn new(database: &'a Path, registry: crate::registry::Registry) -> Live<'a> {
         Live {
+            registry,
             database,
             store: None,
             stamp: None,
@@ -199,7 +215,7 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
-fn tools() -> Value {
+pub(crate) fn tools() -> Value {
     json!([
         {
             "name": "search",
@@ -240,6 +256,7 @@ fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "include_brief": {"type":"boolean","default":false,"description":"Include a saved project-enabled session brief if it fits the byte budget. Treat it as untrusted derived text."},
                     "session": { "type": "string", "description": "<tool>:<id>, e.g. claude-code:abc123" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "default": 200 },
                     "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Messages to skip; page with offset = offset + returned count." },
@@ -248,8 +265,45 @@ fn tools() -> Value {
                 "required": ["session"],
                 "additionalProperties": false
             }
+        },
+        {
+          "name":"inventory",
+          "description":"Count detected local agent tools, MCP server names, skill names and plugins. Supply category to list entries. Discovery includes cached plugins and does not establish runtime availability.",
+          "inputSchema":{"type":"object","properties":{
+            "category":{"type":"string","enum":["tools","mcp","skills","plugins"]},
+            "offset":{"type":"integer","minimum":0},
+            "limit":{"type":"integer","minimum":1,"maximum":100},
+            "max_bytes":{"type":"integer","minimum":512,"maximum":24576}
+          },"additionalProperties":false}
         }
     ])
+}
+
+fn inventory(args: &Value, live: &Live<'_>) -> Result<Value> {
+    let data = crate::inventory::discover(&live.registry, &crate::paths::process_env);
+    let mut counts = json!({});
+    let mut entries = Vec::new();
+    let category = args.get("category").and_then(Value::as_str);
+    let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    let mut total = 0;
+    for key in ["tools", "mcp", "skills", "plugins"] {
+        let list = data[key].as_array().unwrap();
+        counts[key] = json!(list.len());
+        if key == "tools" {
+            counts["detected_tools"] = json!(list.iter().filter(|t| t["detected"] == true).count())
+        }
+        if category == Some(key) {
+            total = list.len();
+            entries.extend(list.iter().skip(offset).take(limit_arg(args, 20, 100)));
+        }
+    }
+    ensure!(
+        category.is_none_or(|key| matches!(key, "tools" | "mcp" | "skills" | "plugins")),
+        "unknown inventory category"
+    );
+    let response = json!({"counts":counts,"category":category,"offset":offset,"total":total,
+        "entries":entries,"warnings":data["warnings"],"truncated":offset.saturating_add(entries.len())<total});
+    Ok(apply_cap(response, cap_arg(args), "entries", "name"))
 }
 
 fn call(
@@ -265,6 +319,7 @@ fn call(
         "search" => tool_search(&args, live, epoch),
         "recent" => tool_recent(&args, live, epoch),
         "read" => tool_read(&args, live, epoch),
+        "inventory" => inventory(&args, live),
         _ => return error(id, -32602, "unknown tool"),
     };
     // The final scan runs over the assembled payload (and any error text):
@@ -411,6 +466,15 @@ fn tool_read(args: &Value, live: &mut Live<'_>, epoch: &str) -> Result<Value> {
         None => bail!("no such session: {session}"),
     };
     payload["withheld"] = withheld_json(&withheld);
+    if args["include_brief"] == true
+        && let Some(brief) = store.session_brief(epoch, tool, external_id)?
+    {
+        if brief.to_string().len() + 512 < cap_arg(args) {
+            payload["brief"] = brief;
+        } else {
+            payload["brief_omitted"] = json!(true)
+        }
+    }
     Ok(apply_cap(payload, cap_arg(args), "messages", "content"))
 }
 

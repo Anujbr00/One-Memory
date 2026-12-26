@@ -16,7 +16,7 @@ use memoryd::lock::{self, Lock};
 use memoryd::paths::{self, process_env};
 use memoryd::redact::Redactor;
 use memoryd::registry::{self, Registry};
-use memoryd::{mcp, sync, time};
+use memoryd::{mcp, sync, time, web};
 
 /// Shared, local memory for AI coding agents.
 #[derive(Parser)]
@@ -47,6 +47,15 @@ enum Command {
     Forget(Forget),
     /// Serve the MCP tools over stdio (stage 2B)
     Serve,
+    /// Serve the One Memory dashboard and API on 127.0.0.1
+    Web(WebArgs),
+}
+
+#[derive(Args)]
+struct WebArgs {
+    /// TCP port on 127.0.0.1 (0 picks an available port)
+    #[arg(long, default_value_t = 0, value_name = "PORT")]
+    port: u16,
 }
 
 #[derive(Args)]
@@ -120,7 +129,8 @@ fn run(cli: Cli) -> Result<()> {
         Command::Sync => run_sync(out, &config_file, &registry_file),
         Command::Search(args) => search(out, &config_file, &args),
         Command::Forget(args) => forget(out, &config_file, &args),
-        Command::Serve => serve(&config_file),
+        Command::Serve => serve(&config_file, &registry_file),
+        Command::Web(args) => run_web(&config_file, &registry_file, &args),
     }
 }
 
@@ -358,12 +368,28 @@ fn run_sync(out: &mut impl Write, config_file: &Path, registry_file: &Path) -> R
 /// their reasons instead of being silently omitted (C17).
 /// `memoryd serve`: the read-only MCP tools over stdio (C18). Configuration
 /// errors fail before the loop; per-request errors stay inside it.
-fn serve(config_file: &Path) -> Result<()> {
+fn serve(config_file: &Path, registry_file: &Path) -> Result<()> {
     let config = Config::load(config_file)?;
     let database = config.database_path(&process_env)?;
     let redactor = Redactor::new(&config.privacy.redact_patterns)?;
     let epoch = policy_epoch(redactor.version(), config.privacy.store_tool_output);
-    mcp::serve(&database, &epoch, &redactor)
+    mcp::serve_with_registry(&database, &epoch, &redactor, Registry::load(registry_file)?)
+}
+
+fn run_web(config_file: &Path, registry_file: &Path, args: &WebArgs) -> Result<()> {
+    let config = Config::load(config_file)?;
+    let registry = Registry::load(registry_file)?;
+    let database = config.database_path(&process_env)?;
+    let redactor = Redactor::new(&config.privacy.redact_patterns)?;
+    let epoch = policy_epoch(redactor.version(), config.privacy.store_tool_output);
+    web::serve(
+        &database,
+        &epoch,
+        config.privacy.store_tool_output,
+        redactor,
+        registry,
+        args.port,
+    )
 }
 
 fn search(out: &mut impl Write, config_file: &Path, args: &SearchArgs) -> Result<()> {

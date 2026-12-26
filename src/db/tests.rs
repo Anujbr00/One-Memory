@@ -272,7 +272,7 @@ fn readonly_open_leaves_the_database_untouched_and_refuses_writes() {
     let before = snapshot();
 
     let store = Store::open_readonly(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.schema_version().unwrap(), 4);
     assert_eq!(store.counts().unwrap().messages, 1);
     // While the read connection is open, any sidecar SQLite has made beside
     // the database is owner-only, like the database file itself.
@@ -342,7 +342,7 @@ fn reopening_is_a_no_op_and_newer_schemas_are_refused() {
     let path = dir.path().join("memory.db");
     Store::open(&path).unwrap();
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.schema_version().unwrap(), 4);
     store
         .conn
         .execute_batch("PRAGMA user_version = 99")
@@ -369,7 +369,7 @@ fn a_stage_1_database_migrates() {
     drop(conn);
 
     let store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 3);
+    assert_eq!(store.schema_version().unwrap(), 4);
     assert_eq!(hits(&store.conn, "messages_fts", "older"), 1);
     assert_eq!(store.counts().unwrap().messages, 1);
 }

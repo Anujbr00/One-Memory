@@ -4,6 +4,7 @@
 //! unredacted can be written by mistake.
 
 mod forget;
+pub(crate) mod intelligence;
 mod read;
 #[cfg(test)]
 mod tests;
@@ -26,13 +27,18 @@ use crate::redact::{Redacted, Redactor, SafeId};
 use crate::time;
 
 pub use forget::{Forgotten, SessionInfo, with_subagents};
-pub use read::{MessageRow, SearchHit, SearchOptions};
+pub use read::{
+    ContextItem, ContextPacket, FileSummary, FileTimelineEntry, HandoffPreview, MessageRow,
+    ProjectDetail, ProjectSummary, SearchHit, SearchOptions, SessionDetail, SessionFileTouch,
+    SessionLink, SourceSummary, VisibleSession,
+};
 
 /// Applied in order; `PRAGMA user_version` records how many have run.
 const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0001_init.sql"),
     include_str!("../migrations/0002_sync.sql"),
     include_str!("../migrations/0003_foundations.sql"),
+    include_str!("../migrations/0004_intelligence.sql"),
 ];
 
 /// The policy a stored session was written under: redaction rules, the
@@ -807,6 +813,9 @@ impl SessionWriter<'_> {
                 if meta.complete { "complete" } else { "partial" }
             ],
         )?;
+        if meta.complete {
+            intelligence::refresh_local(&self.tx, self.id, &meta.policy_epoch)?;
+        }
         bump_generation(&self.tx)?;
         self.tx.commit()?;
         Ok(())

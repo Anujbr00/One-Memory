@@ -1,23 +1,67 @@
-# memoryd
+# One Memory
 
-Shared, local memory for AI coding agents. memoryd reads the session history
-your tools already write and keeps a private, redacted copy in one database, so
-that any agent can look things up in it later.
+**Pick up a coding session where you left off, even when you switch agents.**
 
-**Status: stage 2A of [the plan](docs/plan.md).** `memoryd sync` reads Claude
-Code sessions, and `memoryd forget` deletes them. Search and the MCP server come
-next (2B), so agents can't query it yet.
+One Memory indexes your coding conversations on your machine. Search for a
+function, see which sessions touched its file, and give your next agent a
+context packet with the decisions and unfinished work.
 
-## Install
+[Download Beta 1](https://github.com/Anujbr00/One-Memory/releases/tag/v0.1.0-beta.1) · [Try the demo](#try-the-demo) · [Web guide](docs/web.md) · [Privacy](#privacy)
 
-Needs Rust 1.89 or newer (`sudo pacman -S rust` on CachyOS).
+![One Memory overview showing session activity, recent work, projects and the agent environment](docs/images/overview.png)
+
+## From a question to the original conversation
+
+Suppose you remember changing search ranking but can't remember the weights.
+Search for `search_index`, open the project brief and follow **Source** next
+to the decision. The highlighted reply sits alongside the conversation and
+recorded tool calls. You can check the reasoning before carrying it into a
+new session.
+
+| Project brief | Conversation and recorded edits |
+| --- | --- |
+| [![Project files, current progress, decisions and next steps](docs/images/project.png)](docs/images/project.png) | [![Original conversation with a highlighted source and a requested edit](docs/images/session.png)](docs/images/session.png) |
+
+- **Browse by project.** See recorded file paths, recent sessions and open tasks. Open a file's containing directory in your desktop file manager.
+- **Search from your agent.** Connect an MCP client to `memoryd serve` for search, recent sessions, message retrieval and integration discovery.
+- **Inspect your environment.** Browse detected agent tools, configured MCP servers, skills and plugins. Detection does not start servers.
+- **Choose what leaves your machine.** Use local extracts or opt individual projects into Kilo review. Preview and approve each request, including batches of up to 100 short session excerpts.
+
+**Beta scope** — Claude Code JSONL is the current import format. Other tools
+can query memory over MCP. The file view reflects recorded activity and may
+omit files. A recorded edit describes what the agent requested. Check your
+working tree to confirm the result.
+
+## Try the demo
+
+With Rust 1.89+, Cargo, a C compiler and Python 3 installed, run these commands on Linux.
 
 ```sh
 git clone https://github.com/Anujbr00/One-Memory.git
-cargo install --locked --path One-Memory
-memoryd init     # creates the config and database
-memoryd sync     # reads your sessions
+cd One-Memory
+python3 scripts/demo.py
 ```
+
+Open the private link printed in your terminal. The screenshots use example
+sessions. The demo creates a temporary database and reads local integration
+metadata. Ctrl+C closes the server and removes the temporary home.
+
+## Install
+
+Download the [Linux x86-64 beta (glibc 2.39+)](https://github.com/Anujbr00/One-Memory/releases/tag/v0.1.0-beta.1)
+or build from the checkout above with `cargo install --locked --path .`.
+The dashboard, SQLite and search engine ship in the `memoryd` binary.
+
+```sh
+memoryd init
+# Review privacy settings in ~/.config/memoryd/config.toml before importing.
+memoryd sync
+memoryd web
+```
+
+Keep the launch link private. Run `memoryd sync` again to index new work,
+then refresh the dashboard. Back up existing memory before upgrading to
+schema v4. Earlier binaries may reject the upgraded database.
 
 ## Commands
 
@@ -30,7 +74,9 @@ memoryd sync     # reads your sessions
 | `memoryd forget` | Lists recent sessions |
 | `memoryd forget <ID>...` | Deletes sessions for good. The start of an ID is enough |
 | `memoryd forget --dir <DIR>` | Deletes every session run in `DIR` or below it |
-| `memoryd serve` | MCP server. Not built yet (2B) |
+| `memoryd search <QUERY>` | Find messages by words or identifier parts |
+| `memoryd web --port 0` | Start the dashboard and API on a free loopback port |
+| `memoryd serve` | Serve search, recent, read and inventory over MCP stdio |
 
 `forget` asks before deleting. If forks or resumed sessions repeat the same
 messages, it offers to delete those too. `--yes` skips both questions and keeps
@@ -39,16 +85,20 @@ the copies; add `--copies` to delete them.
 ## What is stored
 
 - **Stored:** your prompts, the agent's replies and compaction summaries, tool
-  calls and their output (cut to the first and last 4 KB), which files the file
+  calls, which files the file
   tools read or changed, session titles and project folders.
+- **Optional:** tool result bodies are off by default. Enable `privacy.store_tool_output` to retain redacted excerpts capped at the first and last 4 KB.
 - **Not stored:** thinking, system prompts, tool definitions, attached and
   @-mentioned files, injected reminders, images and other binary data.
 - **Instruction files** such as `CLAUDE.md`: not stored when Claude Code loads
   them or its file tools read or edit them. If a shell command or another tool
-  prints one, that output is stored like any other.
+  prints one, its output follows the tool result setting.
 
 It all goes into `~/.local/share/memoryd/memory.db`, readable only by you. The
-database isn't encrypted, and memoryd makes no network connections.
+database isn't encrypted. Sync and local extracts run offline. If you enable
+Kilo review for a project and approve an individual preview, the web server
+sends that request to Kilo. [Review privacy and limits](docs/web.md#project-intelligence)
+before using this with private work.
 
 ## Privacy
 
@@ -127,12 +177,6 @@ overrides such as `CODEX_HOME` are honoured. FreeBuff and Codebuff share one
 folder and their chats can't be told apart. `sync` names the tools that have
 sessions here but no adapter yet.
 
-## Speed
-
-memoryd is one self-contained Rust binary, 5.1 MB, with SQLite built in. On a
-GitHub Actions runner, a first `sync` of a 220 MB transcript took 1.2 s and
-peaked at 16 MB of RAM. Running it again with nothing new took under 10 ms.
-
 ## Data model
 
 SQLite in WAL mode: [migrations/](migrations).
@@ -143,17 +187,17 @@ SQLite in WAL mode: [migrations/](migrations).
 | `sources`, `session_sources` | Which files each session came from, and any that failed |
 | `projects`, `project_paths` | One project per repository root |
 | `tombstones` | Hashes of what `forget` removed |
-| `messages_fts` | Full-text index over messages, for 2B |
+| `messages_fts` | Full-text index over messages |
 
-The summary, note and entity tables from stage 1 are unused.
+Project intelligence uses `project_intelligence` and `session_summaries`.
 
 ## Roadmap
 
 - ~~1: skeleton, config, registry, schema~~
 - ~~2A: Claude Code, redaction, `sync`, `forget`~~
-- 2B: `search` and the MCP server
+- ~~2B: `search` and the MCP server~~
 - 2C: OpenCode, Kilo Code, FreeBuff, Antigravity
-- 3: packaging for other users (and a license; the repo has none)
+- 3: wider platform packaging and project licensing
 
 Details in [docs/plan.md](docs/plan.md).
 
@@ -174,3 +218,10 @@ Python 3.11+; Zed's compressed threads also need Python 3.14+ or the `zstd`
 command.
 
 CI runs formatting, lints and tests on every push.
+
+
+## Bundled web dependencies
+
+The dashboard bundles [DOMPurify 3.5.2](https://github.com/cure53/DOMPurify/tree/3.5.2)
+under its [Apache 2.0 license](src/web/ui/LICENSE-DOMPurify) and
+[Lucide icons](src/web/ui/LICENSE-lucide). Assets load locally.

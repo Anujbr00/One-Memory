@@ -49,7 +49,7 @@ fn init_creates_private_files_and_is_repeatable() {
     let second = stdout(&memoryd(h, &["init"]));
     assert!(second.contains("kept"), "{second}");
     let status = stdout(&memoryd(h, &["status"]));
-    assert!(status.contains("schema v3"), "{status}");
+    assert!(status.contains("schema v4"), "{status}");
     assert!(status.contains("sessions  0"), "{status}");
     assert!(status.contains("synced    never"), "{status}");
 }
@@ -78,7 +78,7 @@ fn status_is_read_only() {
     };
     let before = snapshot(&data);
     let status = stdout(&memoryd(h, &["status"]));
-    assert!(status.contains("schema v3"), "{status}");
+    assert!(status.contains("schema v4"), "{status}");
     // The database file is untouched, and the only files status may leave
     // are SQLite's own -wal/-shm, owner-only (C12 as amended).
     let after = snapshot(&data);

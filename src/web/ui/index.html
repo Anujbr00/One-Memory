@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <link rel="icon" href="/favicon.svg" />
+    <title>One Memory</title>
+    <link rel="stylesheet" href="/style.css" />
+    <script type="module" src="/app.js"></script>
+  </head>
+  <body>
+    <div id="workspace">
+      <header>
+        <button id="menu" aria-label="Toggle navigation"></button>
+        <div id="brand">
+          <button>
+            <img width="34" height="34" alt="" src="/favicon.svg" /><span
+              >One Memory</span
+            >
+          </button>
+        </div>
+        <div id="crumb"></div>
+        <span class="spacer"></span>
+        <form id="global" role="search">
+          <input
+            aria-label="Search memory"
+            name="q"
+            placeholder="Search memory…"
+            autocomplete="off"
+            required
+          />
+          <kbd>Ctrl K</kbd>
+        </form>
+
+        <button
+          id="refresh"
+          aria-label="Refresh data"
+          title="Refresh data"
+        ></button>
+      </header>
+      <nav id="nav"></nav>
+      <main tabindex="-1">
+        <noscript>Enable JavaScript to browse One Memory.</noscript>
+      </main>
+    </div>
+    <div id="notice" hidden role="status"></div>
+  </body>
+</html>

@@ -880,7 +880,7 @@ fn mcp_serves_search_recent_and_read_only() {
     assert_eq!(by_id(1)["result"]["protocolVersion"], "2025-03-26");
     assert_eq!(by_id(1)["result"]["serverInfo"]["name"], "memoryd");
 
-    // Exactly the three read-only tools (C18).
+    // Memory retrieval and local inventory are read-only.
     let list = by_id(2);
     let names: Vec<&str> = list["result"]["tools"]
         .as_array()
@@ -888,7 +888,7 @@ fn mcp_serves_search_recent_and_read_only() {
         .iter()
         .map(|tool| tool["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["search", "recent", "read"]);
+    assert_eq!(names, ["search", "recent", "read", "inventory"]);
 
     // C10 through MCP: a part of the identifier, and the whole identifier.
     for id in [3, 4] {
@@ -2308,4 +2308,31 @@ fn a_large_transcript_is_streamed() {
         .unwrap();
     let out = success(out);
     assert!(out.contains("loaded    1 session (401 messages)"), "{out}");
+}
+
+#[test]
+fn inventory_works_before_sync_and_pages_without_returning_config_values() {
+    let home = Home::new();
+    let dir = home.path().join(".codex");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("config.toml"),
+        "[mcp_servers.first]\ncommand='never-run'\n[mcp_servers.second]\nurl='private-endpoint'",
+    )
+    .unwrap();
+    let mut child = home
+        .command(&["serve"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let request = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"inventory","arguments":{"category":"mcp","offset":1,"limit":1}}});
+    writeln!(child.stdin.take().unwrap(), "{request}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let response: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let data = &response["result"]["structuredContent"];
+    assert_eq!(data["counts"]["mcp"], 2);
+    assert_eq!(data["entries"][0]["name"], "second");
+    assert!(!response.to_string().contains("private-endpoint"));
+    assert!(!home.database().exists());
 }
