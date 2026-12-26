@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install the published Linux beta. Requires access to the GitHub repository.
+# Install the precompiled Linux beta from the public GitHub release.
 set -eu
 
 main() {
@@ -16,20 +16,18 @@ main() {
         echo "This beta binary requires Linux x86_64. See the README for building from source." >&2
         return 1
     }
-    for command in gh sha256sum tar mktemp install mv awk chmod mkdir rm; do
+    for command in curl sha256sum tar mktemp install mv awk chmod mkdir rm; do
         command -v "$command" >/dev/null 2>&1 || { echo "Install $command first." >&2; return 1; }
     done
-    gh auth status >/dev/null 2>&1 || {
-        echo "Run gh auth login with an account that can access $repository, then retry." >&2
-        return 1
-    }
     temporary=$(mktemp -d)
     staged=
     trap 'rm -rf "$temporary"; if [ -n "$staged" ]; then rm -f "$staged"; fi' EXIT
     trap 'exit 1' HUP INT TERM
     archive=memoryd-0.1.0-beta.1-linux-x86_64.tar.gz
     echo "Downloading One Memory $release…"
-    gh release download "$release" --repo "$repository" --pattern "$archive" --pattern SHA256SUMS --dir "$temporary"
+    download="https://github.com/$repository/releases/download/$release"
+    curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 300 "$download/$archive" --output "$temporary/$archive"
+    curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 15 --max-time 60 "$download/SHA256SUMS" --output "$temporary/SHA256SUMS"
     # Verify only this asset. Never interpret arbitrary filenames from the manifest.
     expected=$(awk -v file="$archive" '$2 == file {print $1}' "$temporary/SHA256SUMS")
     [ "${#expected}" -eq 64 ] || { echo "Missing or invalid checksum." >&2; return 1; }

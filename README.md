@@ -44,16 +44,14 @@ The web dashboard, search engine and SQLite storage ship together in one Rust bi
 
 ### One line
 
-With [GitHub CLI](https://cli.github.com/) installed and signed in through
-`gh auth login`, run this in your terminal.
+Download and install the precompiled release.
 
 ```sh
-gh api -H 'Accept: application/vnd.github.raw+json' repos/Anujbr00/One-Memory/contents/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/Anujbr00/One-Memory/main/install.sh | sh
 ```
 
-The repository is currently private. Your GitHub account needs access to download
-the installer and beta. The prebuilt binary requires **Linux x86_64, glibc 2.39+
-and libgcc**.
+Requires **Linux x86_64, glibc 2.39+, libgcc and curl**. No GitHub account
+or Rust toolchain is needed.
 
 The installer downloads Beta 1, verifies its SHA-256 checksum, checks that it
 runs, and installs `~/.local/bin/memoryd`. It prints a PATH reminder if needed.
@@ -77,7 +75,7 @@ import new work, then refresh the dashboard.
 You need Rust 1.89+, Cargo and a C compiler. The demo also needs Python 3.
 
 ```sh
-gh repo clone Anujbr00/One-Memory
+git clone https://github.com/Anujbr00/One-Memory.git
 cd One-Memory
 cargo install --locked --path .
 ```

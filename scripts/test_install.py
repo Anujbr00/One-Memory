@@ -36,14 +36,18 @@ class InstallerTests(unittest.TestCase):
             (root / "SHA256SUMS").write_text(f"{digest}  {ARCHIVE}\n")
             scripts = {
                 "uname": '#!/bin/sh\ncase "$1" in -s) echo Linux;; -m) echo x86_64;; esac\n',
-                "gh": """#!/bin/sh
-[ "$1" = auth ] && exit 0
+                "gh": "#!/bin/sh\necho 'GitHub CLI must not be called' >&2\nexit 99\n",
+                "curl": """#!/bin/sh
 [ "$INSTALL_TEST_MODE" = download-fails ] && exit 1
 while [ "$#" -gt 0 ]; do
-    if [ "$1" = --dir ]; then shift; destination=$1; fi
+    case "$1" in
+        --output) shift; destination=$1 ;;
+        https://*) file=${1##*/} ;;
+    esac
     shift
 done
-cp "$INSTALL_TEST_FIXTURE/"*.tar.gz "$INSTALL_TEST_FIXTURE/SHA256SUMS" "$destination/"
+[ "$INSTALL_TEST_MODE" = checksum-download-fails ] && [ "$file" = SHA256SUMS ] && exit 1
+cp "$INSTALL_TEST_FIXTURE/$file" "$destination"
 """,
             }
             if mode == "unsupported":
@@ -75,6 +79,9 @@ cp "$INSTALL_TEST_FIXTURE/"*.tar.gz "$INSTALL_TEST_FIXTURE/SHA256SUMS" "$destina
 
     def test_download_failure_preserves_existing(self):
         self.run_install("download-fails")
+
+    def test_checksum_download_failure_preserves_existing(self):
+        self.run_install("checksum-download-fails")
 
     def test_incompatible_binary_preserves_existing(self):
         self.run_install("cannot-run")
