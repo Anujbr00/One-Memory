@@ -16,6 +16,7 @@ jobs:
         with:
           python-version: "3.x"
       - run: python3 scripts/test_probe.py
+      - run: sh -n install.sh && python3 scripts/test_install.py
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
